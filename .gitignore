@@ -1,0 +1,49 @@
+# Python 缓存与构建产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 测试与工具缓存
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Conda 与虚拟环境
+.conda/
+.venv/
+venv/
+env/
+
+# 本地环境变量与 Streamlit 密钥
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# 本地敏感配置与运行日志
+config/secret_key
+config/logs/
+
+# SQLite 运行数据库及其辅助文件
+storage/*.db
+storage/*.db-*
+storage/*.sqlite
+storage/*.sqlite3
+
+# 用户上传的运行文件（保留目录占位文件）
+storage/**
+!storage/.gitkeep
+
+# 生成的运行结果（保留目录占位文件）
+artifacts/**
+!artifacts/.gitkeep
+
+# 编辑器与操作系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
