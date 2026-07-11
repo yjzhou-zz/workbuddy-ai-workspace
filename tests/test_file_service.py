@@ -1,3 +1,5 @@
+from pathlib import PurePosixPath
+
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -10,11 +12,19 @@ from src.file_service import (
     FileWorkspaceNotFoundError,
     InvalidFileMetadataError,
     SharedFileNotFoundError,
+    UploadCompensationError,
     create_file_record,
+    create_shared_file_from_upload,
     get_file_for_workspace,
     list_files_for_workspace,
 )
 from src.models import SharedFile, User, Workspace, WorkspaceMember
+from src.storage_service import (
+    InvalidFileContentError,
+    StorageDeleteError,
+    UnsupportedFileTypeError,
+    resolve_storage_path,
+)
 
 
 @pytest.fixture
@@ -557,3 +567,387 @@ def test_correct_file_id_in_workspace_returns_record(
 
     assert result.id == second.id
     assert result.id != first.id
+
+
+@pytest.fixture
+def upload_storage_root(tmp_path):
+    return tmp_path / "upload-storage"
+
+
+def test_owner_can_upload_and_create_record(
+    session,
+    workspace_members,
+    upload_storage_root,
+):
+    workspace, owner, _, _ = workspace_members
+
+    shared_file = create_shared_file_from_upload(
+        session,
+        workspace.id,
+        owner.id,
+        "report.pdf",
+        b"%PDF-content",
+        upload_storage_root,
+    )
+
+    assert shared_file.id is not None
+
+
+def test_member_can_upload_and_create_record(
+    session,
+    workspace_members,
+    upload_storage_root,
+):
+    workspace, _, member, _ = workspace_members
+
+    shared_file = create_shared_file_from_upload(
+        session,
+        workspace.id,
+        member.id,
+        "notes.txt",
+        b"content",
+        upload_storage_root,
+    )
+
+    assert shared_file.uploaded_by_user_id == member.id
+
+
+def test_upload_record_fields_match_stored_file(
+    session,
+    workspace_members,
+    upload_storage_root,
+):
+    workspace, owner, _, _ = workspace_members
+    content = b"# document"
+
+    shared_file = create_shared_file_from_upload(
+        session,
+        workspace.id,
+        owner.id,
+        " README.MD ",
+        content,
+        upload_storage_root,
+    )
+    absolute_path = resolve_storage_path(
+        shared_file.relative_path,
+        upload_storage_root,
+    )
+
+    assert shared_file.original_filename == "README.MD"
+    assert shared_file.stored_filename == absolute_path.name
+    assert shared_file.size_bytes == absolute_path.stat().st_size
+    assert shared_file.size_bytes == len(content)
+
+
+def test_uploaded_file_content_matches_input(
+    session,
+    workspace_members,
+    upload_storage_root,
+):
+    workspace, owner, _, _ = workspace_members
+    content = b"exact content"
+
+    shared_file = create_shared_file_from_upload(
+        session,
+        workspace.id,
+        owner.id,
+        "notes.txt",
+        content,
+        upload_storage_root,
+    )
+
+    assert resolve_storage_path(
+        shared_file.relative_path,
+        upload_storage_root,
+    ).read_bytes() == content
+
+
+def test_uploaded_record_uses_relative_path(
+    session,
+    workspace_members,
+    upload_storage_root,
+):
+    workspace, owner, _, _ = workspace_members
+
+    shared_file = create_shared_file_from_upload(
+        session,
+        workspace.id,
+        owner.id,
+        "notes.txt",
+        b"content",
+        upload_storage_root,
+    )
+
+    assert shared_file.relative_path.startswith(
+        f"workspaces/{workspace.id}/files/"
+    )
+    assert not PurePosixPath(shared_file.relative_path).is_absolute()
+
+
+def test_database_model_does_not_store_absolute_path():
+    assert "absolute_path" not in SharedFile.__table__.columns
+
+
+def test_non_member_is_rejected_before_file_write(
+    session,
+    workspace_members,
+    upload_storage_root,
+    monkeypatch,
+):
+    workspace, _, _, non_member = workspace_members
+    save_called = False
+
+    def unexpected_save(*args, **kwargs):
+        nonlocal save_called
+        save_called = True
+        raise AssertionError("save should not be called")
+
+    monkeypatch.setattr("src.file_service.save_uploaded_file", unexpected_save)
+
+    with pytest.raises(FileMembershipRequiredError):
+        create_shared_file_from_upload(
+            session,
+            workspace.id,
+            non_member.id,
+            "notes.txt",
+            b"content",
+            upload_storage_root,
+        )
+
+    assert save_called is False
+
+
+def test_non_member_upload_creates_no_file_or_record(
+    session,
+    workspace_members,
+    upload_storage_root,
+):
+    workspace, _, _, non_member = workspace_members
+
+    with pytest.raises(FileMembershipRequiredError):
+        create_shared_file_from_upload(
+            session,
+            workspace.id,
+            non_member.id,
+            "notes.txt",
+            b"content",
+            upload_storage_root,
+        )
+
+    assert not upload_storage_root.exists()
+    assert list(session.scalars(select(SharedFile))) == []
+
+
+@pytest.mark.parametrize(
+    ("workspace_id", "user_id", "expected_error"),
+    [
+        (999, 1, FileWorkspaceNotFoundError),
+        (1, 999, FileUploaderNotFoundError),
+    ],
+)
+def test_unknown_upload_target_creates_nothing(
+    session,
+    workspace_members,
+    upload_storage_root,
+    workspace_id,
+    user_id,
+    expected_error,
+):
+    workspace, owner, _, _ = workspace_members
+    actual_workspace_id = (
+        workspace.id if workspace_id == 1 else workspace_id
+    )
+    actual_user_id = owner.id if user_id == 1 else user_id
+
+    with pytest.raises(expected_error):
+        create_shared_file_from_upload(
+            session,
+            actual_workspace_id,
+            actual_user_id,
+            "notes.txt",
+            b"content",
+            upload_storage_root,
+        )
+
+    assert not upload_storage_root.exists()
+    assert list(session.scalars(select(SharedFile))) == []
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected_error"),
+    [
+        ("archive.zip", b"content", UnsupportedFileTypeError),
+        ("notes.txt", b"", InvalidFileContentError),
+    ],
+)
+def test_invalid_upload_creates_no_database_record(
+    session,
+    workspace_members,
+    upload_storage_root,
+    filename,
+    content,
+    expected_error,
+):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(expected_error):
+        create_shared_file_from_upload(
+            session,
+            workspace.id,
+            owner.id,
+            filename,
+            content,
+            upload_storage_root,
+        )
+
+    assert list(session.scalars(select(SharedFile))) == []
+
+
+def test_database_failure_removes_saved_file_and_record(
+    session,
+    workspace_members,
+    upload_storage_root,
+    monkeypatch,
+):
+    workspace, owner, _, _ = workspace_members
+    saved_path = None
+
+    def failing_create_file_record(**kwargs):
+        nonlocal saved_path
+        saved_path = resolve_storage_path(
+            kwargs["relative_path"],
+            upload_storage_root,
+        )
+        session.rollback()
+        raise InvalidFileMetadataError("simulated database failure")
+
+    monkeypatch.setattr(
+        "src.file_service.create_file_record",
+        failing_create_file_record,
+    )
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_shared_file_from_upload(
+            session,
+            workspace.id,
+            owner.id,
+            "notes.txt",
+            b"content",
+            upload_storage_root,
+        )
+
+    assert saved_path is not None
+    assert not saved_path.exists()
+    assert saved_path.parent.is_dir()
+    assert list(session.scalars(select(SharedFile))) == []
+
+
+def test_successful_upload_uses_workspace_files_directory(
+    session,
+    workspace_members,
+    upload_storage_root,
+):
+    workspace, owner, _, _ = workspace_members
+
+    shared_file = create_shared_file_from_upload(
+        session,
+        workspace.id,
+        owner.id,
+        "notes.txt",
+        b"content",
+        upload_storage_root,
+    )
+    absolute_path = resolve_storage_path(
+        shared_file.relative_path,
+        upload_storage_root,
+    )
+
+    assert absolute_path.parent == (
+        upload_storage_root
+        / "workspaces"
+        / str(workspace.id)
+        / "files"
+    ).resolve()
+
+
+def test_different_workspace_uploads_use_different_directories(
+    session,
+    workspace_members,
+    upload_storage_root,
+):
+    first_workspace, first_owner, _, _ = workspace_members
+    second_owner = User(display_name="赵六")
+    second_workspace = Workspace(name="设计团队", creator=second_owner)
+    second_workspace.memberships.append(
+        WorkspaceMember(user=second_owner, role="owner")
+    )
+    session.add(second_workspace)
+    session.commit()
+
+    first_file = create_shared_file_from_upload(
+        session,
+        first_workspace.id,
+        first_owner.id,
+        "first.txt",
+        b"first",
+        upload_storage_root,
+    )
+    second_file = create_shared_file_from_upload(
+        session,
+        second_workspace.id,
+        second_owner.id,
+        "second.txt",
+        b"second",
+        upload_storage_root,
+    )
+
+    first_path = resolve_storage_path(
+        first_file.relative_path,
+        upload_storage_root,
+    )
+    second_path = resolve_storage_path(
+        second_file.relative_path,
+        upload_storage_root,
+    )
+
+    assert first_path.parent != second_path.parent
+
+
+def test_compensation_failure_preserves_both_errors(
+    session,
+    workspace_members,
+    upload_storage_root,
+    monkeypatch,
+):
+    workspace, owner, _, _ = workspace_members
+    database_error = InvalidFileMetadataError("database failure")
+    cleanup_error = StorageDeleteError("cleanup failure")
+
+    def failing_create_file_record(**kwargs):
+        del kwargs
+        session.rollback()
+        raise database_error
+
+    def failing_delete(*args, **kwargs):
+        del args, kwargs
+        raise cleanup_error
+
+    monkeypatch.setattr(
+        "src.file_service.create_file_record",
+        failing_create_file_record,
+    )
+    monkeypatch.setattr("src.file_service.delete_stored_file", failing_delete)
+
+    with pytest.raises(UploadCompensationError) as error_info:
+        create_shared_file_from_upload(
+            session,
+            workspace.id,
+            owner.id,
+            "notes.txt",
+            b"content",
+            upload_storage_root,
+        )
+
+    assert error_info.value.database_error is database_error
+    assert error_info.value.cleanup_error is cleanup_error
+    assert error_info.value.__cause__ is database_error

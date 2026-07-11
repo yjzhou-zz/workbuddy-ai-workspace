@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from src.models import SharedFile, User, Workspace, WorkspaceMember
+from src.storage_service import delete_stored_file, save_uploaded_file
 
 
 class FileServiceError(Exception):
@@ -200,3 +201,79 @@ def get_file_for_workspace(
             "共享文件不存在或不属于目标 Workspace。"
         )
     return shared_file
+
+
+class UploadCompensationError(FileServiceError):
+    """数据库失败且已保存文件的补偿清理失败。"""
+
+    def __init__(
+        self,
+        database_error: Exception,
+        cleanup_error: Exception,
+    ) -> None:
+        super().__init__("文件元数据创建失败，且补偿清理未完成。")
+        self.database_error = database_error
+        self.cleanup_error = cleanup_error
+
+
+def _validate_upload_access(
+    session: Session,
+    workspace_id: int,
+    uploader_user_id: int,
+) -> None:
+    if session.get(Workspace, workspace_id) is None:
+        raise FileWorkspaceNotFoundError("Workspace 不存在。")
+
+    if session.get(User, uploader_user_id) is None:
+        raise FileUploaderNotFoundError("上传用户不存在。")
+
+    membership_statement = select(WorkspaceMember).where(
+        WorkspaceMember.workspace_id == workspace_id,
+        WorkspaceMember.user_id == uploader_user_id,
+    )
+    if session.scalar(membership_statement) is None:
+        raise FileMembershipRequiredError(
+            "上传用户不是目标 Workspace 的成员。"
+        )
+
+
+def create_shared_file_from_upload(
+    session: Session,
+    workspace_id: int,
+    uploader_user_id: int,
+    original_filename: str,
+    content: bytes | bytearray,
+    storage_root=None,
+) -> SharedFile:
+    _validate_upload_access(session, workspace_id, uploader_user_id)
+
+    stored_file = save_uploaded_file(
+        workspace_id=workspace_id,
+        original_filename=original_filename,
+        content=content,
+        storage_root=storage_root,
+    )
+
+    try:
+        return create_file_record(
+            session=session,
+            workspace_id=workspace_id,
+            uploader_user_id=uploader_user_id,
+            original_filename=stored_file.original_filename,
+            stored_filename=stored_file.stored_filename,
+            relative_path=stored_file.relative_path,
+            size_bytes=stored_file.size_bytes,
+        )
+    except Exception as database_error:
+        try:
+            delete_stored_file(
+                stored_file.relative_path,
+                storage_root=storage_root,
+                missing_ok=True,
+            )
+        except Exception as cleanup_error:
+            raise UploadCompensationError(
+                database_error,
+                cleanup_error,
+            ) from database_error
+        raise

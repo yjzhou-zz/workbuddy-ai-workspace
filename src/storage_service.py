@@ -202,3 +202,31 @@ def save_uploaded_file(
         size_bytes=len(file_content),
         absolute_path=absolute_path,
     )
+
+
+class StoredFileNotFoundError(StorageServiceError):
+    """目标存储文件不存在。"""
+
+
+class StorageDeleteError(StorageServiceError):
+    """目标存储文件删除失败。"""
+
+
+def delete_stored_file(
+    relative_path: str,
+    storage_root: str | Path | None = None,
+    missing_ok: bool = True,
+) -> None:
+    absolute_path = resolve_storage_path(relative_path, storage_root)
+
+    if absolute_path.is_dir():
+        raise StorageDeleteError("目标路径不是可删除的文件。")
+
+    try:
+        absolute_path.unlink()
+    except FileNotFoundError as error:
+        if missing_ok:
+            return
+        raise StoredFileNotFoundError("目标存储文件不存在。") from error
+    except OSError as error:
+        raise StorageDeleteError("目标存储文件删除失败。") from error

@@ -8,10 +8,13 @@ from src.storage_service import (
     InvalidFileContentError,
     InvalidStorageFilenameError,
     InvalidWorkspaceStoragePathError,
+    StorageDeleteError,
     StorageFileAlreadyExistsError,
     StorageWriteError,
+    StoredFileNotFoundError,
     UnsupportedFileTypeError,
     build_relative_file_path,
+    delete_stored_file,
     generate_stored_filename,
     resolve_storage_path,
     save_uploaded_file,
@@ -329,3 +332,70 @@ def test_save_does_not_create_runtime_database(tmp_path, monkeypatch):
 
     assert result.absolute_path.exists()
     assert not (isolated_storage / "team_workspace.db").exists()
+
+
+def test_delete_stored_file_removes_file_inside_root(tmp_path):
+    result = save_uploaded_file(1, "notes.txt", b"content", tmp_path)
+
+    delete_stored_file(result.relative_path, tmp_path)
+
+    assert not result.absolute_path.exists()
+
+
+def test_deleted_file_no_longer_exists(tmp_path):
+    result = save_uploaded_file(1, "notes.txt", b"content", tmp_path)
+    delete_stored_file(result.relative_path, tmp_path)
+    assert result.absolute_path.exists() is False
+
+
+def test_delete_missing_file_is_allowed_by_default(tmp_path):
+    delete_stored_file("workspaces/1/files/missing.txt", tmp_path)
+
+
+def test_delete_missing_file_can_be_rejected(tmp_path):
+    with pytest.raises(StoredFileNotFoundError):
+        delete_stored_file(
+            "workspaces/1/files/missing.txt",
+            tmp_path,
+            missing_ok=False,
+        )
+
+
+def test_delete_rejects_absolute_path(tmp_path):
+    with pytest.raises(InvalidWorkspaceStoragePathError):
+        delete_stored_file(str(tmp_path / "file.txt"), tmp_path)
+
+
+def test_delete_rejects_parent_path_segment(tmp_path):
+    with pytest.raises(InvalidWorkspaceStoragePathError):
+        delete_stored_file("../outside.txt", tmp_path)
+
+
+def test_delete_rejects_directory_target(tmp_path):
+    target_directory = tmp_path / "workspaces" / "1" / "files"
+    target_directory.mkdir(parents=True)
+
+    with pytest.raises(StorageDeleteError):
+        delete_stored_file("workspaces/1/files", tmp_path)
+
+    assert target_directory.is_dir()
+
+
+def test_delete_keeps_parent_directory(tmp_path):
+    result = save_uploaded_file(1, "notes.txt", b"content", tmp_path)
+    parent_directory = result.absolute_path.parent
+
+    delete_stored_file(result.relative_path, tmp_path)
+
+    assert parent_directory.is_dir()
+
+
+def test_delete_cannot_remove_file_outside_root(tmp_path):
+    storage_root = tmp_path / "storage"
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_bytes(b"keep")
+
+    with pytest.raises(InvalidWorkspaceStoragePathError):
+        delete_stored_file("../outside.txt", storage_root)
+
+    assert outside_file.read_bytes() == b"keep"
