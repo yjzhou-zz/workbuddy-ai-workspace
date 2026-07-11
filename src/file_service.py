@@ -1,7 +1,7 @@
 from pathlib import PurePosixPath, PureWindowsPath
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from src.models import SharedFile, User, Workspace, WorkspaceMember
 
@@ -23,7 +23,15 @@ class FileUploaderNotFoundError(FileServiceError):
 
 
 class FileMembershipRequiredError(FileServiceError):
-    """上传用户必须是目标 Workspace 成员。"""
+    """用户必须是目标 Workspace 成员。"""
+
+
+class FileUserNotFoundError(FileServiceError):
+    """请求用户不存在。"""
+
+
+class SharedFileNotFoundError(FileServiceError):
+    """共享文件不存在或不属于目标 Workspace。"""
 
 
 def _normalize_required_text(value: str, field_name: str) -> str:
@@ -132,3 +140,63 @@ def create_file_record(
     except Exception:
         session.rollback()
         raise
+
+def _validate_file_access(
+    session: Session,
+    workspace_id: int,
+    requesting_user_id: int,
+) -> None:
+    if session.get(Workspace, workspace_id) is None:
+        raise FileWorkspaceNotFoundError("Workspace 不存在。")
+
+    if session.get(User, requesting_user_id) is None:
+        raise FileUserNotFoundError("请求用户不存在。")
+
+    membership_statement = select(WorkspaceMember).where(
+        WorkspaceMember.workspace_id == workspace_id,
+        WorkspaceMember.user_id == requesting_user_id,
+    )
+    if session.scalar(membership_statement) is None:
+        raise FileMembershipRequiredError(
+            "请求用户不是目标 Workspace 的成员。"
+        )
+
+
+def list_files_for_workspace(
+    session: Session,
+    workspace_id: int,
+    requesting_user_id: int,
+) -> list[SharedFile]:
+    _validate_file_access(session, workspace_id, requesting_user_id)
+
+    statement = (
+        select(SharedFile)
+        .options(joinedload(SharedFile.uploader))
+        .where(SharedFile.workspace_id == workspace_id)
+        .order_by(SharedFile.created_at, SharedFile.id)
+    )
+    return list(session.scalars(statement))
+
+
+def get_file_for_workspace(
+    session: Session,
+    file_id: int,
+    workspace_id: int,
+    requesting_user_id: int,
+) -> SharedFile:
+    _validate_file_access(session, workspace_id, requesting_user_id)
+
+    statement = (
+        select(SharedFile)
+        .options(joinedload(SharedFile.uploader))
+        .where(
+            SharedFile.id == file_id,
+            SharedFile.workspace_id == workspace_id,
+        )
+    )
+    shared_file = session.scalar(statement)
+    if shared_file is None:
+        raise SharedFileNotFoundError(
+            "共享文件不存在或不属于目标 Workspace。"
+        )
+    return shared_file

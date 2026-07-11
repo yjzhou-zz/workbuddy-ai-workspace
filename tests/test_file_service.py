@@ -6,9 +6,13 @@ from src.db import create_engine_for_url, initialize_database
 from src.file_service import (
     FileMembershipRequiredError,
     FileUploaderNotFoundError,
+    FileUserNotFoundError,
     FileWorkspaceNotFoundError,
     InvalidFileMetadataError,
+    SharedFileNotFoundError,
     create_file_record,
+    get_file_for_workspace,
+    list_files_for_workspace,
 )
 from src.models import SharedFile, User, Workspace, WorkspaceMember
 
@@ -299,3 +303,257 @@ def test_failure_rolls_back_pending_file_record(session, workspace_members):
         )
 
     assert list(session.scalars(select(SharedFile))) == []
+
+
+def test_workspace_member_can_list_files(session, workspace_members):
+    workspace, _, member, _ = workspace_members
+    shared_file = create_valid_record(session, workspace.id, member.id)
+
+    files = list_files_for_workspace(session, workspace.id, member.id)
+
+    assert [item.id for item in files] == [shared_file.id]
+
+
+def test_owner_can_list_files(session, workspace_members):
+    workspace, owner, _, _ = workspace_members
+    create_valid_record(session, workspace.id, owner.id)
+
+    files = list_files_for_workspace(session, workspace.id, owner.id)
+
+    assert len(files) == 1
+
+
+def test_member_can_list_files(session, workspace_members):
+    workspace, owner, member, _ = workspace_members
+    create_valid_record(session, workspace.id, owner.id)
+
+    files = list_files_for_workspace(session, workspace.id, member.id)
+
+    assert len(files) == 1
+
+
+def test_empty_workspace_file_list_is_empty(session, workspace_members):
+    workspace, owner, _, _ = workspace_members
+
+    assert list_files_for_workspace(session, workspace.id, owner.id) == []
+
+
+def test_file_list_has_stable_created_at_and_id_order(
+    session,
+    workspace_members,
+):
+    from datetime import datetime, timezone
+
+    workspace, owner, _, _ = workspace_members
+    first = create_valid_record(
+        session,
+        workspace.id,
+        owner.id,
+        stored_filename="first.txt",
+    )
+    second = create_valid_record(
+        session,
+        workspace.id,
+        owner.id,
+        stored_filename="second.txt",
+    )
+    third = create_valid_record(
+        session,
+        workspace.id,
+        owner.id,
+        stored_filename="third.txt",
+    )
+    same_time = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    first.created_at = same_time
+    second.created_at = same_time
+    third.created_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    session.commit()
+
+    files = list_files_for_workspace(session, workspace.id, owner.id)
+
+    assert [item.id for item in files] == [third.id, first.id, second.id]
+
+
+def test_file_list_preloads_uploader_name(session, workspace_members):
+    workspace, _, member, _ = workspace_members
+    create_valid_record(session, workspace.id, member.id)
+
+    files = list_files_for_workspace(session, workspace.id, member.id)
+    session.expunge_all()
+
+    assert files[0].uploader.display_name == "李四"
+
+
+def test_non_member_cannot_list_files(session, workspace_members):
+    workspace, _, _, non_member = workspace_members
+
+    with pytest.raises(FileMembershipRequiredError):
+        list_files_for_workspace(session, workspace.id, non_member.id)
+
+
+def test_unknown_user_cannot_list_files(session, workspace_members):
+    workspace, _, _, _ = workspace_members
+
+    with pytest.raises(FileUserNotFoundError):
+        list_files_for_workspace(session, workspace.id, 999)
+
+
+def test_unknown_workspace_cannot_list_files(session, workspace_members):
+    _, owner, _, _ = workspace_members
+
+    with pytest.raises(FileWorkspaceNotFoundError):
+        list_files_for_workspace(session, 999, owner.id)
+
+
+def test_file_lists_are_isolated_by_workspace(session, workspace_members):
+    first_workspace, first_owner, _, _ = workspace_members
+    second_owner = User(display_name="赵六")
+    second_workspace = Workspace(name="设计团队", creator=second_owner)
+    second_workspace.memberships.append(
+        WorkspaceMember(user=second_owner, role="owner")
+    )
+    session.add(second_workspace)
+    session.commit()
+    first_file = create_valid_record(
+        session,
+        first_workspace.id,
+        first_owner.id,
+        stored_filename="first.txt",
+    )
+    second_file = create_valid_record(
+        session,
+        second_workspace.id,
+        second_owner.id,
+        stored_filename="second.txt",
+    )
+
+    files = list_files_for_workspace(
+        session,
+        second_workspace.id,
+        second_owner.id,
+    )
+
+    assert [item.id for item in files] == [second_file.id]
+    assert first_file.id not in {item.id for item in files}
+
+
+def test_member_can_get_workspace_file(session, workspace_members):
+    workspace, owner, member, _ = workspace_members
+    shared_file = create_valid_record(session, workspace.id, owner.id)
+
+    result = get_file_for_workspace(
+        session,
+        shared_file.id,
+        workspace.id,
+        member.id,
+    )
+
+    assert result.id == shared_file.id
+
+
+def test_regular_member_can_get_file(session, workspace_members):
+    workspace, owner, member, _ = workspace_members
+    shared_file = create_valid_record(session, workspace.id, owner.id)
+
+    result = get_file_for_workspace(
+        session,
+        shared_file.id,
+        workspace.id,
+        member.id,
+    )
+
+    assert result.uploader.display_name == owner.display_name
+
+
+def test_non_member_cannot_get_file(session, workspace_members):
+    workspace, owner, _, non_member = workspace_members
+    shared_file = create_valid_record(session, workspace.id, owner.id)
+
+    with pytest.raises(FileMembershipRequiredError):
+        get_file_for_workspace(
+            session,
+            shared_file.id,
+            workspace.id,
+            non_member.id,
+        )
+
+
+def test_unknown_user_cannot_get_file(session, workspace_members):
+    workspace, owner, _, _ = workspace_members
+    shared_file = create_valid_record(session, workspace.id, owner.id)
+
+    with pytest.raises(FileUserNotFoundError):
+        get_file_for_workspace(
+            session,
+            shared_file.id,
+            workspace.id,
+            999,
+        )
+
+
+def test_unknown_workspace_cannot_get_file(session, workspace_members):
+    workspace, owner, _, _ = workspace_members
+    shared_file = create_valid_record(session, workspace.id, owner.id)
+
+    with pytest.raises(FileWorkspaceNotFoundError):
+        get_file_for_workspace(session, shared_file.id, 999, owner.id)
+
+
+def test_unknown_file_id_is_rejected(session, workspace_members):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(SharedFileNotFoundError):
+        get_file_for_workspace(session, 999, workspace.id, owner.id)
+
+
+def test_other_workspace_id_cannot_read_file(session, workspace_members):
+    first_workspace, first_owner, _, _ = workspace_members
+    shared_file = create_valid_record(
+        session,
+        first_workspace.id,
+        first_owner.id,
+    )
+    second_owner = User(display_name="赵六")
+    second_workspace = Workspace(name="设计团队", creator=second_owner)
+    second_workspace.memberships.append(
+        WorkspaceMember(user=second_owner, role="owner")
+    )
+    session.add(second_workspace)
+    session.commit()
+
+    with pytest.raises(SharedFileNotFoundError):
+        get_file_for_workspace(
+            session,
+            shared_file.id,
+            second_workspace.id,
+            second_owner.id,
+        )
+
+
+def test_correct_file_id_in_workspace_returns_record(
+    session,
+    workspace_members,
+):
+    workspace, owner, _, _ = workspace_members
+    first = create_valid_record(
+        session,
+        workspace.id,
+        owner.id,
+        stored_filename="first.txt",
+    )
+    second = create_valid_record(
+        session,
+        workspace.id,
+        owner.id,
+        stored_filename="second.txt",
+    )
+
+    result = get_file_for_workspace(
+        session,
+        second.id,
+        workspace.id,
+        owner.id,
+    )
+
+    assert result.id == second.id
+    assert result.id != first.id
