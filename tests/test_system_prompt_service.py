@@ -10,6 +10,7 @@ from src.system_prompt_service import (
     SystemPromptOwnerPermissionRequiredError,
     SystemPromptUserNotFoundError,
     SystemPromptWorkspaceNotFoundError,
+    clear_workspace_system_prompt,
     get_workspace_system_prompt,
     set_workspace_system_prompt,
 )
@@ -326,4 +327,130 @@ def test_setting_prompt_does_not_affect_other_workspace(
     prompt_a = session.get(WorkspaceSystemPrompt, workspace_a.id)
     prompt_b = session.get(WorkspaceSystemPrompt, workspace_b.id)
     assert prompt_a.content == "Updated Workspace A prompt"
+    assert prompt_b.content == "Workspace B prompt"
+
+
+def test_owner_clears_existing_workspace_system_prompt(
+    session,
+    workspace_context,
+):
+    workspace, owner, _, _ = workspace_context
+    create_prompt(session, workspace, owner)
+
+    result = clear_workspace_system_prompt(
+        session,
+        workspace.id,
+        owner.id,
+    )
+
+    assert result is True
+    assert session.get(WorkspaceSystemPrompt, workspace.id) is None
+
+
+def test_cleared_workspace_system_prompt_query_returns_none(
+    session,
+    workspace_context,
+):
+    workspace, owner, _, _ = workspace_context
+    create_prompt(session, workspace, owner)
+    clear_workspace_system_prompt(session, workspace.id, owner.id)
+
+    result = get_workspace_system_prompt(session, workspace.id, owner.id)
+
+    assert result is None
+
+
+def test_clearing_unconfigured_workspace_system_prompt_returns_false(
+    session,
+    workspace_context,
+):
+    workspace, owner, _, _ = workspace_context
+
+    result = clear_workspace_system_prompt(
+        session,
+        workspace.id,
+        owner.id,
+    )
+
+    assert result is False
+    assert session.get(WorkspaceSystemPrompt, workspace.id) is None
+
+
+def test_member_cannot_clear_workspace_system_prompt(
+    session,
+    workspace_context,
+):
+    workspace, owner, member, _ = workspace_context
+    prompt = create_prompt(session, workspace, owner, "Retained prompt")
+
+    with pytest.raises(SystemPromptOwnerPermissionRequiredError):
+        clear_workspace_system_prompt(session, workspace.id, member.id)
+
+    assert session.get(WorkspaceSystemPrompt, workspace.id) is prompt
+    assert prompt.content == "Retained prompt"
+
+
+def test_non_member_cannot_clear_workspace_system_prompt(
+    session,
+    workspace_context,
+):
+    workspace, owner, _, non_member = workspace_context
+    prompt = create_prompt(session, workspace, owner, "Retained prompt")
+
+    with pytest.raises(SystemPromptMembershipRequiredError):
+        clear_workspace_system_prompt(
+            session,
+            workspace.id,
+            non_member.id,
+        )
+
+    assert session.get(WorkspaceSystemPrompt, workspace.id) is prompt
+
+
+def test_unknown_user_cannot_clear_workspace_system_prompt(
+    session,
+    workspace_context,
+):
+    workspace, owner, _, _ = workspace_context
+    prompt = create_prompt(session, workspace, owner)
+
+    with pytest.raises(SystemPromptUserNotFoundError):
+        clear_workspace_system_prompt(session, workspace.id, 999999)
+
+    assert session.get(WorkspaceSystemPrompt, workspace.id) is prompt
+
+
+def test_unknown_workspace_cannot_clear_system_prompt(
+    session,
+    workspace_context,
+):
+    _, owner, _, _ = workspace_context
+
+    with pytest.raises(SystemPromptWorkspaceNotFoundError):
+        clear_workspace_system_prompt(session, 999999, owner.id)
+
+
+def test_clearing_prompt_does_not_affect_other_workspace(
+    session,
+    workspace_context,
+):
+    workspace_a, owner, _, _ = workspace_context
+    workspace_b = Workspace(name="Clear-independent Workspace", creator=owner)
+    workspace_b.memberships.append(
+        WorkspaceMember(user=owner, role="owner")
+    )
+    session.add(workspace_b)
+    session.commit()
+    create_prompt(session, workspace_a, owner, "Workspace A prompt")
+    prompt_b = create_prompt(session, workspace_b, owner, "Workspace B prompt")
+
+    result = clear_workspace_system_prompt(
+        session,
+        workspace_a.id,
+        owner.id,
+    )
+
+    assert result is True
+    assert session.get(WorkspaceSystemPrompt, workspace_a.id) is None
+    assert session.get(WorkspaceSystemPrompt, workspace_b.id) is prompt_b
     assert prompt_b.content == "Workspace B prompt"

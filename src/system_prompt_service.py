@@ -123,3 +123,49 @@ def set_workspace_system_prompt(
     except SQLAlchemyError:
         session.rollback()
         raise
+
+
+def clear_workspace_system_prompt(
+    session: Session,
+    workspace_id: int,
+    requesting_user_id: int,
+) -> bool:
+    """Delete a Workspace prompt for an authorized Owner."""
+    if session.get(Workspace, workspace_id) is None:
+        raise SystemPromptWorkspaceNotFoundError(
+            "Workspace does not exist."
+        )
+
+    if session.get(User, requesting_user_id) is None:
+        raise SystemPromptUserNotFoundError(
+            "Requesting user does not exist."
+        )
+
+    membership = get_workspace_membership(
+        session,
+        workspace_id,
+        requesting_user_id,
+    )
+    if membership is None:
+        raise SystemPromptMembershipRequiredError(
+            "Workspace membership is required."
+        )
+    if membership.role != "owner":
+        raise SystemPromptOwnerPermissionRequiredError(
+            "Workspace Owner permission is required."
+        )
+
+    try:
+        statement = select(WorkspaceSystemPrompt).where(
+            WorkspaceSystemPrompt.workspace_id == workspace_id
+        )
+        prompt = session.scalar(statement)
+        if prompt is None:
+            return False
+
+        session.delete(prompt)
+        session.commit()
+        return True
+    except SQLAlchemyError:
+        session.rollback()
+        raise
