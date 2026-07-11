@@ -6,10 +6,13 @@ from src.db import SessionLocal
 from src.models import User
 from src.workspace_service import (
     InvalidWorkspaceNameError,
+    MembershipRequiredError,
+    WorkspaceNotFoundError,
     WorkspaceServiceError,
     create_workspace,
     get_workspace_for_user,
     get_workspace_membership,
+    list_workspace_members,
     list_workspaces_for_user,
 )
 
@@ -112,3 +115,35 @@ with SessionLocal() as session:
     st.write(f"创建者：{current_workspace.creator.display_name}")
     st.write(f"创建时间：{current_workspace.created_at}")
     st.write(f"当前用户角色：{membership.role}")
+
+    try:
+        workspace_members = list_workspace_members(
+            session,
+            current_workspace.id,
+            selected_user_id,
+        )
+    except WorkspaceNotFoundError:
+        st.session_state["current_workspace_id"] = None
+        st.error("当前 Workspace 不存在。")
+        st.stop()
+    except MembershipRequiredError:
+        st.session_state["current_workspace_id"] = None
+        st.error("当前用户无权查看该 Workspace 的成员。")
+        st.stop()
+    except WorkspaceServiceError:
+        st.error("成员列表暂时无法加载。")
+        st.stop()
+
+    # Session 关闭前转为普通值，页面不持有 ORM 对象。
+    member_rows = [
+        {
+            "成员": member.user.display_name,
+            "角色": "Owner" if member.role == "owner" else "Member",
+            "加入时间": member.joined_at,
+        }
+        for member in workspace_members
+    ]
+
+    st.divider()
+    st.subheader("Workspace Members")
+    st.dataframe(member_rows, hide_index=True, width="stretch")
