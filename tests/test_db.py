@@ -33,6 +33,7 @@ def test_initialize_database_creates_required_tables(database_engine):
         "workspaces",
         "workspace_members",
         "shared_files",
+        "workspace_system_prompts",
     } <= table_names
 
 
