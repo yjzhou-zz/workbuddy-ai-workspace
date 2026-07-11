@@ -1,9 +1,17 @@
 import streamlit as st
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.db import SessionLocal
 from src.models import User
-from src.workspace_service import list_workspaces_for_user
+from src.workspace_service import (
+    InvalidWorkspaceNameError,
+    WorkspaceServiceError,
+    create_workspace,
+    get_workspace_for_user,
+    get_workspace_membership,
+    list_workspaces_for_user,
+)
 
 
 st.title("Workspaces")
@@ -31,17 +39,76 @@ with SessionLocal() as session:
 
     # 用户切换后始终按 ID 重新读取用户，不在 session_state 保存 ORM 对象。
     current_user = session.get(User, selected_user_id)
-    workspaces = list_workspaces_for_user(session, selected_user_id)
 
     st.subheader(f"当前用户：{current_user.display_name}")
     st.write(f"用户 ID：{current_user.id}")
+
+    with st.form("create_workspace_form", clear_on_submit=True):
+        workspace_name = st.text_input("Workspace 名称")
+        create_submitted = st.form_submit_button("Create Workspace")
+
+    if create_submitted:
+        try:
+            created_workspace = create_workspace(
+                session,
+                workspace_name,
+                selected_user_id,
+            )
+        except InvalidWorkspaceNameError:
+            st.error("Workspace 名称不能为空。")
+        except WorkspaceServiceError as error:
+            st.error(str(error))
+        except SQLAlchemyError:
+            st.error("创建 Workspace 失败，请稍后重试。")
+        else:
+            st.session_state["current_workspace_id"] = created_workspace.id
+            st.success(f"Workspace“{created_workspace.name}”创建成功。")
+
+    workspaces = list_workspaces_for_user(session, selected_user_id)
     st.metric("已加入的 Workspace 数量", len(workspaces))
 
     if not workspaces:
+        st.session_state["current_workspace_id"] = None
         st.info("当前用户尚未加入任何 Workspace。")
-    else:
-        for workspace in workspaces:
-            with st.container(border=True):
-                st.subheader(workspace.name)
-                st.write(f"Workspace ID：{workspace.id}")
-                st.write(f"创建时间：{workspace.created_at}")
+        st.stop()
+
+    workspace_names = {workspace.id: workspace.name for workspace in workspaces}
+    workspace_ids = list(workspace_names)
+    current_workspace_id = st.session_state.get("current_workspace_id")
+
+    # 用户切换后只保留新用户有权访问的 Workspace 选择。
+    if current_workspace_id not in workspace_names:
+        current_workspace_id = workspace_ids[0]
+
+    selected_workspace_id = st.selectbox(
+        "Current Workspace",
+        options=workspace_ids,
+        index=workspace_ids.index(current_workspace_id),
+        format_func=workspace_names.__getitem__,
+    )
+    st.session_state["current_workspace_id"] = selected_workspace_id
+
+    try:
+        current_workspace = get_workspace_for_user(
+            session,
+            selected_workspace_id,
+            selected_user_id,
+        )
+    except WorkspaceServiceError:
+        st.session_state["current_workspace_id"] = None
+        st.error("当前 Workspace 不存在或无权访问。")
+        st.stop()
+
+    membership = get_workspace_membership(
+        session,
+        current_workspace.id,
+        selected_user_id,
+    )
+
+    st.divider()
+    st.subheader("当前 Workspace")
+    st.write(f"名称：{current_workspace.name}")
+    st.write(f"Workspace ID：{current_workspace.id}")
+    st.write(f"创建者：{current_workspace.creator.display_name}")
+    st.write(f"创建时间：{current_workspace.created_at}")
+    st.write(f"当前用户角色：{membership.role}")
