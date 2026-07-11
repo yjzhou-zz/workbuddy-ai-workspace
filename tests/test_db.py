@@ -256,3 +256,179 @@ def test_workspace_system_prompt_relationships_and_persistence(
         assert reloaded_prompt.updated_by is reloaded_updated_by
         assert reloaded_prompt in reloaded_updated_by.updated_system_prompts
         assert reloaded_workspace_without_prompt.system_prompt is None
+
+
+def test_workspace_system_prompt_rejects_duplicate_workspace(
+    database_engine,
+):
+    with Session(database_engine) as session:
+        user = User(display_name="Duplicate Prompt User")
+        workspace = Workspace(name="Duplicate Prompt Workspace", creator=user)
+        session.add(workspace)
+        session.flush()
+        workspace_id = workspace.id
+        user_id = user.id
+        session.add(
+            WorkspaceSystemPrompt(
+                workspace_id=workspace_id,
+                content="Original prompt content",
+                updated_by_user_id=user_id,
+            )
+        )
+        session.commit()
+        session.expunge_all()
+
+        session.add(
+            WorkspaceSystemPrompt(
+                workspace_id=workspace_id,
+                content="Replacement prompt content",
+                updated_by_user_id=user_id,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            session.commit()
+        session.rollback()
+
+        stored_prompt = session.get(WorkspaceSystemPrompt, workspace_id)
+        assert stored_prompt is not None
+        assert stored_prompt.content == "Original prompt content"
+
+
+def test_workspace_system_prompts_are_isolated_by_workspace(
+    database_engine,
+):
+    with Session(database_engine) as session:
+        user = User(display_name="Isolated Prompt User")
+        workspace_a = Workspace(name="Workspace A", creator=user)
+        workspace_b = Workspace(name="Workspace B", creator=user)
+        session.add_all([workspace_a, workspace_b])
+        session.flush()
+        workspace_a_id = workspace_a.id
+        workspace_b_id = workspace_b.id
+        user_id = user.id
+        session.add_all(
+            [
+                WorkspaceSystemPrompt(
+                    workspace_id=workspace_a_id,
+                    content="Prompt content for Workspace A",
+                    updated_by_user_id=user_id,
+                ),
+                WorkspaceSystemPrompt(
+                    workspace_id=workspace_b_id,
+                    content="Prompt content for Workspace B",
+                    updated_by_user_id=user_id,
+                ),
+            ]
+        )
+        session.commit()
+        session.expunge_all()
+
+        reloaded_workspace_a = session.get(Workspace, workspace_a_id)
+        reloaded_workspace_b = session.get(Workspace, workspace_b_id)
+        prompt_a = session.get(WorkspaceSystemPrompt, workspace_a_id)
+        prompt_b = session.get(WorkspaceSystemPrompt, workspace_b_id)
+
+        assert prompt_a is not None
+        assert prompt_b is not None
+        assert reloaded_workspace_a.system_prompt is prompt_a
+        assert reloaded_workspace_b.system_prompt is prompt_b
+        assert prompt_a.workspace_id == workspace_a_id
+        assert prompt_b.workspace_id == workspace_b_id
+        assert prompt_a.content == "Prompt content for Workspace A"
+        assert prompt_b.content == "Prompt content for Workspace B"
+        assert reloaded_workspace_a.system_prompt is not prompt_b
+        assert reloaded_workspace_b.system_prompt is not prompt_a
+
+
+def test_workspace_system_prompt_requires_existing_workspace(
+    database_engine,
+):
+    with Session(database_engine) as session:
+        user = User(display_name="Missing Workspace Prompt User")
+        session.add(user)
+        session.commit()
+
+        session.add(
+            WorkspaceSystemPrompt(
+                workspace_id=999999,
+                content="Prompt without a Workspace",
+                updated_by_user_id=user.id,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            session.commit()
+        session.rollback()
+
+        assert session.get(WorkspaceSystemPrompt, 999999) is None
+
+
+def test_workspace_system_prompt_requires_existing_updated_by_user(
+    database_engine,
+):
+    with Session(database_engine) as session:
+        creator = User(display_name="Valid Prompt Workspace Creator")
+        workspace = Workspace(name="Valid Prompt Workspace", creator=creator)
+        session.add(workspace)
+        session.commit()
+        workspace_id = workspace.id
+
+        session.add(
+            WorkspaceSystemPrompt(
+                workspace_id=workspace_id,
+                content="Prompt without an editor",
+                updated_by_user_id=999999,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            session.commit()
+        session.rollback()
+
+        assert session.get(WorkspaceSystemPrompt, workspace_id) is None
+        assert session.get(Workspace, workspace_id) is not None
+
+
+def test_deleting_workspace_cascades_only_its_system_prompt(
+    database_engine,
+):
+    with Session(database_engine) as session:
+        user = User(display_name="Cascade Prompt User")
+        workspace_a = Workspace(name="Cascade Workspace A", creator=user)
+        workspace_b = Workspace(name="Cascade Workspace B", creator=user)
+        session.add_all([workspace_a, workspace_b])
+        session.flush()
+        user_id = user.id
+        workspace_a_id = workspace_a.id
+        workspace_b_id = workspace_b.id
+        session.add_all(
+            [
+                WorkspaceSystemPrompt(
+                    workspace_id=workspace_a_id,
+                    content="Prompt removed with Workspace A",
+                    updated_by_user_id=user_id,
+                ),
+                WorkspaceSystemPrompt(
+                    workspace_id=workspace_b_id,
+                    content="Prompt retained for Workspace B",
+                    updated_by_user_id=user_id,
+                ),
+            ]
+        )
+        session.commit()
+        session.expunge_all()
+
+        workspace_to_delete = session.get(Workspace, workspace_a_id)
+        session.delete(workspace_to_delete)
+        session.commit()
+        session.expunge_all()
+
+        assert session.get(Workspace, workspace_a_id) is None
+        assert session.get(WorkspaceSystemPrompt, workspace_a_id) is None
+        assert session.get(Workspace, workspace_b_id) is not None
+        retained_prompt = session.get(
+            WorkspaceSystemPrompt,
+            workspace_b_id,
+        )
+        assert retained_prompt is not None
+        assert retained_prompt.workspace_id == workspace_b_id
+        assert retained_prompt.content == "Prompt retained for Workspace B"
+        assert session.get(User, user_id) is not None
