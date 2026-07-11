@@ -4,9 +4,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from src.db import SessionLocal
 from src.workspace_service import (
     InvalidWorkspaceNameError,
+    MemberAlreadyExistsError,
     MembershipRequiredError,
+    OwnerPermissionRequiredError,
+    UserNotFoundError,
     WorkspaceNotFoundError,
     WorkspaceServiceError,
+    add_workspace_member,
     create_workspace,
     get_workspace_for_user,
     get_workspace_membership,
@@ -146,3 +150,55 @@ with SessionLocal() as session:
     st.divider()
     st.subheader("Workspace Members")
     st.dataframe(member_rows, hide_index=True, width="stretch")
+
+    if membership.role == "owner":
+        existing_member_ids = {
+            workspace_member.user_id for workspace_member in workspace_members
+        }
+        candidate_users = [
+            user for user in users if user.id not in existing_member_ids
+        ]
+
+        st.subheader("Add Member")
+        if not candidate_users:
+            st.info(
+                "All demo users are already members of this Workspace."
+            )
+        else:
+            candidate_names = {
+                user.id: user.display_name for user in candidate_users
+            }
+            candidate_ids = list(candidate_names)
+            selected_candidate_id = st.selectbox(
+                "Demo User",
+                options=candidate_ids,
+                format_func=candidate_names.__getitem__,
+            )
+
+            if st.button("Add Member"):
+                try:
+                    added_membership = add_workspace_member(
+                        session,
+                        workspace_id=current_workspace.id,
+                        owner_user_id=selected_user_id,
+                        new_user_id=selected_candidate_id,
+                    )
+                except MemberAlreadyExistsError:
+                    st.error("该用户已经是当前 Workspace 的成员。")
+                except OwnerPermissionRequiredError:
+                    st.error("只有 Owner 可以添加成员。")
+                except MembershipRequiredError:
+                    st.error("当前用户不是该 Workspace 的成员。")
+                except UserNotFoundError:
+                    st.error("选择的用户不存在。")
+                except WorkspaceNotFoundError:
+                    st.session_state["current_workspace_id"] = None
+                    st.error("当前 Workspace 不存在。")
+                except SQLAlchemyError:
+                    st.error("添加成员失败，请稍后重试。")
+                except WorkspaceServiceError:
+                    st.error("无法添加成员，请刷新页面后重试。")
+                else:
+                    added_user_name = candidate_names[added_membership.user_id]
+                    st.success(f"已添加成员：{added_user_name}。")
+                    st.rerun()
