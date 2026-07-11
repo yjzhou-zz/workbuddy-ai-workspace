@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -15,7 +15,21 @@ DEMO_USER_NAMES = ("张三", "李四")
 
 
 def create_engine_for_url(database_url: str) -> Engine:
-    return create_engine(database_url)
+    database_engine = create_engine(database_url)
+
+    if database_engine.dialect.name == "sqlite":
+
+        @event.listens_for(database_engine, "connect")
+        def enable_sqlite_foreign_keys(
+            dbapi_connection,
+            connection_record,
+        ) -> None:
+            del connection_record
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+    return database_engine
 
 
 # 运行数据库只在首次连接时创建；导入模块不会生成数据库文件。

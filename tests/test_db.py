@@ -1,5 +1,5 @@
 import pytest
-from sqlalchemy import event, inspect, select
+from sqlalchemy import inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -11,17 +11,18 @@ from src.models import SharedFile, User, Workspace, WorkspaceMember
 def database_engine(tmp_path):
     database_path = tmp_path / "test_team_workspace.db"
     engine = create_engine_for_url(f"sqlite:///{database_path.as_posix()}")
-
-    @event.listens_for(engine, "connect")
-    def enable_sqlite_foreign_keys(dbapi_connection, connection_record):
-        del connection_record
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
     initialize_database(engine)
     yield engine
     engine.dispose()
+
+
+def test_sqlite_foreign_keys_are_enabled(database_engine):
+    with database_engine.connect() as connection:
+        foreign_keys_enabled = connection.exec_driver_sql(
+            "PRAGMA foreign_keys"
+        ).scalar_one()
+
+    assert foreign_keys_enabled == 1
 
 
 def test_initialize_database_creates_required_tables(database_engine):
