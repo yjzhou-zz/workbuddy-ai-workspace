@@ -230,3 +230,34 @@ def delete_stored_file(
         raise StoredFileNotFoundError("目标存储文件不存在。") from error
     except OSError as error:
         raise StorageDeleteError("目标存储文件删除失败。") from error
+
+
+class InvalidStoredFileError(StorageServiceError):
+    """目标不是可读取的普通文件。"""
+
+
+class StorageReadError(StorageServiceError):
+    """目标存储文件读取失败。"""
+
+
+def read_stored_file(
+    relative_path: str,
+    storage_root: str | Path | None = None,
+) -> bytes:
+    absolute_path = resolve_storage_path(relative_path, storage_root)
+
+    if not absolute_path.exists():
+        raise StoredFileNotFoundError("目标存储文件不存在。")
+    if absolute_path.is_dir() or not absolute_path.is_file():
+        raise InvalidStoredFileError("目标不是可读取的普通文件。")
+
+    try:
+        return absolute_path.read_bytes()
+    except FileNotFoundError as error:
+        raise StoredFileNotFoundError("目标存储文件不存在。") from error
+    except (IsADirectoryError, NotADirectoryError) as error:
+        raise InvalidStoredFileError(
+            "目标不是可读取的普通文件。"
+        ) from error
+    except OSError as error:
+        raise StorageReadError("目标存储文件读取失败。") from error

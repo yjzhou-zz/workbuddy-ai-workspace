@@ -7,15 +7,18 @@ from src.storage_service import (
     FileTooLargeError,
     InvalidFileContentError,
     InvalidStorageFilenameError,
+    InvalidStoredFileError,
     InvalidWorkspaceStoragePathError,
     StorageDeleteError,
     StorageFileAlreadyExistsError,
+    StorageReadError,
     StorageWriteError,
     StoredFileNotFoundError,
     UnsupportedFileTypeError,
     build_relative_file_path,
     delete_stored_file,
     generate_stored_filename,
+    read_stored_file,
     resolve_storage_path,
     save_uploaded_file,
 )
@@ -399,3 +402,115 @@ def test_delete_cannot_remove_file_outside_root(tmp_path):
         delete_stored_file("../outside.txt", storage_root)
 
     assert outside_file.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize(
+    ("original_filename", "content"),
+    [
+        ("report.pdf", b"%PDF-readable"),
+        ("notes.txt", b"readable text"),
+        ("README.md", b"# Readable Markdown"),
+    ],
+)
+def test_read_stored_file_returns_supported_file_bytes(
+    tmp_path,
+    original_filename,
+    content,
+):
+    result = save_uploaded_file(1, original_filename, content, tmp_path)
+
+    assert read_stored_file(result.relative_path, tmp_path) == content
+
+
+def test_read_content_exactly_matches_original_bytes(tmp_path):
+    content = bytes(range(256))
+    result = save_uploaded_file(1, "data.txt", content, tmp_path)
+
+    assert read_stored_file(result.relative_path, tmp_path) == content
+
+
+def test_read_missing_file_is_rejected(tmp_path):
+    with pytest.raises(StoredFileNotFoundError):
+        read_stored_file("workspaces/1/files/missing.txt", tmp_path)
+
+
+def test_read_directory_target_is_rejected(tmp_path):
+    directory = tmp_path / "workspaces" / "1" / "files"
+    directory.mkdir(parents=True)
+
+    with pytest.raises(InvalidStoredFileError):
+        read_stored_file("workspaces/1/files", tmp_path)
+
+
+def test_read_posix_absolute_path_is_rejected(tmp_path):
+    with pytest.raises(InvalidWorkspaceStoragePathError):
+        read_stored_file("/outside/file.txt", tmp_path)
+
+
+def test_read_windows_absolute_path_is_rejected(tmp_path):
+    with pytest.raises(InvalidWorkspaceStoragePathError):
+        read_stored_file(r"C:\outside\file.txt", tmp_path)
+
+
+def test_read_parent_path_segment_is_rejected(tmp_path):
+    with pytest.raises(InvalidWorkspaceStoragePathError):
+        read_stored_file("../outside.txt", tmp_path)
+
+
+def test_read_cannot_access_file_outside_storage_root(tmp_path):
+    storage_root = tmp_path / "storage"
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_bytes(b"private")
+
+    with pytest.raises(InvalidWorkspaceStoragePathError):
+        read_stored_file("../outside.txt", storage_root)
+
+    assert outside_file.read_bytes() == b"private"
+
+
+def test_read_does_not_change_file_content(tmp_path):
+    content = b"unchanged"
+    result = save_uploaded_file(1, "notes.txt", content, tmp_path)
+
+    read_stored_file(result.relative_path, tmp_path)
+
+    assert result.absolute_path.read_bytes() == content
+
+
+def test_read_missing_file_creates_nothing(tmp_path):
+    storage_root = tmp_path / "missing-storage"
+
+    with pytest.raises(StoredFileNotFoundError):
+        read_stored_file("workspaces/1/files/missing.txt", storage_root)
+
+    assert not storage_root.exists()
+
+
+def test_non_regular_file_is_rejected(tmp_path, monkeypatch):
+    result = save_uploaded_file(1, "notes.txt", b"content", tmp_path)
+    original_is_file = Path.is_file
+
+    def report_non_regular(path):
+        if path == result.absolute_path:
+            return False
+        return original_is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", report_non_regular)
+
+    with pytest.raises(InvalidStoredFileError):
+        read_stored_file(result.relative_path, tmp_path)
+
+
+def test_read_os_error_is_wrapped(tmp_path, monkeypatch):
+    result = save_uploaded_file(1, "notes.txt", b"content", tmp_path)
+
+    def failing_read(path):
+        del path
+        raise PermissionError("simulated read failure")
+
+    monkeypatch.setattr(Path, "read_bytes", failing_read)
+
+    with pytest.raises(StorageReadError) as error_info:
+        read_stored_file(result.relative_path, tmp_path)
+
+    assert isinstance(error_info.value.__cause__, PermissionError)
