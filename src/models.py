@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -29,6 +29,9 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    uploaded_files: Mapped[list["SharedFile"]] = relationship(
+        back_populates="uploader",
+    )
 
 
 class Workspace(Base):
@@ -48,6 +51,11 @@ class Workspace(Base):
     memberships: Mapped[list["WorkspaceMember"]] = relationship(
         back_populates="workspace",
         cascade="all, delete-orphan",
+    )
+    files: Mapped[list["SharedFile"]] = relationship(
+        back_populates="workspace",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
 
@@ -76,3 +84,29 @@ class WorkspaceMember(Base):
 
     workspace: Mapped[Workspace] = relationship(back_populates="memberships")
     user: Mapped[User] = relationship(back_populates="memberships")
+
+
+class SharedFile(Base):
+    __tablename__ = "shared_files"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    original_filename: Mapped[str] = mapped_column(String, nullable=False)
+    stored_filename: Mapped[str] = mapped_column(String, nullable=False)
+    relative_path: Mapped[str] = mapped_column(String, nullable=False)
+    uploaded_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id"),
+        nullable=False,
+    )
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+
+    workspace: Mapped[Workspace] = relationship(back_populates="files")
+    uploader: Mapped[User] = relationship(back_populates="uploaded_files")
