@@ -2,8 +2,16 @@ import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.db import SessionLocal
-from src.system_prompt_service import SystemPromptServiceError
-from src.system_prompt_service import get_workspace_system_prompt
+from src.system_prompt_service import (
+    SystemPromptContentRequiredError,
+    SystemPromptMembershipRequiredError,
+    SystemPromptOwnerPermissionRequiredError,
+    SystemPromptServiceError,
+    SystemPromptUserNotFoundError,
+    SystemPromptWorkspaceNotFoundError,
+    get_workspace_system_prompt,
+    set_workspace_system_prompt,
+)
 from src.workspace_service import (
     WorkspaceServiceError,
     get_workspace_for_user,
@@ -67,3 +75,57 @@ if prompt_content is None:
     st.info("No shared System Prompt has been configured for this workspace.")
 else:
     st.code(prompt_content, language=None)
+
+if current_role == "owner":
+    st.divider()
+    st.subheader("Edit System Prompt")
+    edited_content = st.text_area(
+        "Shared System Prompt",
+        value=prompt_content or "",
+        key=f"system_prompt_editor_{current_workspace_id}",
+        height=240,
+    )
+
+    if st.button(
+        "Save Changes",
+        key=f"save_system_prompt_{current_workspace_id}",
+        type="primary",
+    ):
+        try:
+            with SessionLocal() as save_session:
+                set_workspace_system_prompt(
+                    save_session,
+                    workspace_id=current_workspace_id,
+                    requesting_user_id=current_user_id,
+                    content=edited_content,
+                )
+        except SystemPromptContentRequiredError:
+            st.warning(
+                "System Prompt content cannot be blank. "
+                "Use the clear action when it becomes available."
+            )
+        except SystemPromptOwnerPermissionRequiredError:
+            st.error(
+                "Owner permission is required to modify the shared "
+                "System Prompt."
+            )
+        except (
+            SystemPromptMembershipRequiredError,
+            SystemPromptUserNotFoundError,
+            SystemPromptWorkspaceNotFoundError,
+        ):
+            st.session_state["current_workspace_id"] = None
+            st.error(
+                "The selected Workspace is unavailable or access was denied."
+            )
+            st.stop()
+        except SystemPromptServiceError:
+            st.error("The shared System Prompt could not be saved.")
+        except SQLAlchemyError:
+            st.error(
+                "The shared System Prompt could not be saved. "
+                "Please try again."
+            )
+        else:
+            st.success("The shared System Prompt was saved.")
+            st.rerun()
