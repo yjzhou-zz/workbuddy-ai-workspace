@@ -432,3 +432,36 @@ def test_deleting_workspace_cascades_only_its_system_prompt(
         assert retained_prompt.workspace_id == workspace_b_id
         assert retained_prompt.content == "Prompt retained for Workspace B"
         assert session.get(User, user_id) is not None
+
+
+def test_workspace_system_prompt_timestamps_when_content_is_updated(
+    database_engine,
+):
+    with Session(database_engine) as session:
+        user = User(display_name="Timestamp Prompt User")
+        workspace = Workspace(name="Timestamp Prompt Workspace", creator=user)
+        session.add(workspace)
+        session.flush()
+        prompt = WorkspaceSystemPrompt(
+            workspace_id=workspace.id,
+            content="Initial prompt content",
+            updated_by_user_id=user.id,
+        )
+        session.add(prompt)
+        session.commit()
+        session.refresh(prompt)
+
+        initial_created_at = prompt.created_at
+        initial_updated_at = prompt.updated_at
+        workspace_id = prompt.workspace_id
+        updated_by_user_id = prompt.updated_by_user_id
+
+        prompt.content = "Updated prompt content"
+        session.commit()
+        session.refresh(prompt)
+
+        assert prompt.content == "Updated prompt content"
+        assert prompt.created_at == initial_created_at
+        assert prompt.updated_at >= initial_updated_at
+        assert prompt.workspace_id == workspace_id
+        assert prompt.updated_by_user_id == updated_by_user_id
