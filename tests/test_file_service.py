@@ -1,0 +1,301 @@
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from src.db import create_engine_for_url, initialize_database
+from src.file_service import (
+    FileMembershipRequiredError,
+    FileUploaderNotFoundError,
+    FileWorkspaceNotFoundError,
+    InvalidFileMetadataError,
+    create_file_record,
+)
+from src.models import SharedFile, User, Workspace, WorkspaceMember
+
+
+@pytest.fixture
+def session(tmp_path):
+    database_path = tmp_path / "test_file_service.db"
+    engine = create_engine_for_url(f"sqlite:///{database_path.as_posix()}")
+    initialize_database(engine)
+    with Session(engine) as database_session:
+        yield database_session
+    engine.dispose()
+
+
+@pytest.fixture
+def workspace_members(session):
+    owner = User(display_name="张三")
+    member = User(display_name="李四")
+    non_member = User(display_name="王五")
+    workspace = Workspace(name="产品团队", creator=owner)
+    workspace.memberships.extend(
+        [
+            WorkspaceMember(user=owner, role="owner"),
+            WorkspaceMember(user=member, role="member"),
+        ]
+    )
+    session.add_all([workspace, non_member])
+    session.commit()
+    return workspace, owner, member, non_member
+
+
+def create_valid_record(session, workspace_id, uploader_user_id, **changes):
+    metadata = {
+        "original_filename": "需求说明.md",
+        "stored_filename": "stored-name.md",
+        "relative_path": "workspaces/1/files/stored-name.md",
+        "size_bytes": 128,
+    }
+    metadata.update(changes)
+    return create_file_record(
+        session,
+        workspace_id,
+        uploader_user_id,
+        **metadata,
+    )
+
+
+def test_workspace_member_can_create_file_record(session, workspace_members):
+    workspace, _, member, _ = workspace_members
+
+    shared_file = create_valid_record(session, workspace.id, member.id)
+
+    assert shared_file.id is not None
+
+
+def test_created_record_has_correct_workspace_id(session, workspace_members):
+    workspace, owner, _, _ = workspace_members
+
+    shared_file = create_valid_record(session, workspace.id, owner.id)
+
+    assert shared_file.workspace_id == workspace.id
+
+
+def test_created_record_has_correct_uploader_id(session, workspace_members):
+    workspace, _, member, _ = workspace_members
+
+    shared_file = create_valid_record(session, workspace.id, member.id)
+
+    assert shared_file.uploaded_by_user_id == member.id
+
+
+def test_filenames_are_trimmed(session, workspace_members):
+    workspace, owner, _, _ = workspace_members
+
+    shared_file = create_valid_record(
+        session,
+        workspace.id,
+        owner.id,
+        original_filename="  需求说明.md  ",
+        stored_filename="  stored-name.md  ",
+    )
+
+    assert shared_file.original_filename == "需求说明.md"
+    assert shared_file.stored_filename == "stored-name.md"
+
+
+def test_non_member_cannot_create_file_record(session, workspace_members):
+    workspace, _, _, non_member = workspace_members
+
+    with pytest.raises(FileMembershipRequiredError):
+        create_valid_record(session, workspace.id, non_member.id)
+
+
+def test_unknown_workspace_is_rejected(session, workspace_members):
+    _, owner, _, _ = workspace_members
+
+    with pytest.raises(FileWorkspaceNotFoundError):
+        create_valid_record(session, 999, owner.id)
+
+
+def test_unknown_uploader_is_rejected(session, workspace_members):
+    workspace, _, _, _ = workspace_members
+
+    with pytest.raises(FileUploaderNotFoundError):
+        create_valid_record(session, workspace.id, 999)
+
+
+@pytest.mark.parametrize("original_filename", ["", "   "])
+def test_blank_original_filename_is_rejected(
+    session,
+    workspace_members,
+    original_filename,
+):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_valid_record(
+            session,
+            workspace.id,
+            owner.id,
+            original_filename=original_filename,
+        )
+
+
+@pytest.mark.parametrize("stored_filename", ["", "   "])
+def test_blank_stored_filename_is_rejected(
+    session,
+    workspace_members,
+    stored_filename,
+):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_valid_record(
+            session,
+            workspace.id,
+            owner.id,
+            stored_filename=stored_filename,
+        )
+
+
+@pytest.mark.parametrize(
+    "stored_filename",
+    ["files/name.txt", r"files\name.txt"],
+)
+def test_stored_filename_with_separator_is_rejected(
+    session,
+    workspace_members,
+    stored_filename,
+):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_valid_record(
+            session,
+            workspace.id,
+            owner.id,
+            stored_filename=stored_filename,
+        )
+
+
+@pytest.mark.parametrize("relative_path", ["", "   "])
+def test_blank_relative_path_is_rejected(
+    session,
+    workspace_members,
+    relative_path,
+):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_valid_record(
+            session,
+            workspace.id,
+            owner.id,
+            relative_path=relative_path,
+        )
+
+
+def test_windows_absolute_path_is_rejected(session, workspace_members):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_valid_record(
+            session,
+            workspace.id,
+            owner.id,
+            relative_path=r"C:\storage\file.txt",
+        )
+
+
+def test_posix_absolute_path_is_rejected(session, workspace_members):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_valid_record(
+            session,
+            workspace.id,
+            owner.id,
+            relative_path="/storage/file.txt",
+        )
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    ["workspaces/../file.txt", r"workspaces\..\file.txt"],
+)
+def test_parent_path_segment_is_rejected(
+    session,
+    workspace_members,
+    relative_path,
+):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_valid_record(
+            session,
+            workspace.id,
+            owner.id,
+            relative_path=relative_path,
+        )
+
+
+def test_negative_size_is_rejected(session, workspace_members):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_valid_record(
+            session,
+            workspace.id,
+            owner.id,
+            size_bytes=-1,
+        )
+
+
+@pytest.mark.parametrize("size_bytes", [1.5, "128", None])
+def test_non_integer_size_is_rejected(
+    session,
+    workspace_members,
+    size_bytes,
+):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_valid_record(
+            session,
+            workspace.id,
+            owner.id,
+            size_bytes=size_bytes,
+        )
+
+
+@pytest.mark.parametrize("size_bytes", [True, False])
+def test_boolean_size_is_rejected(
+    session,
+    workspace_members,
+    size_bytes,
+):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_valid_record(
+            session,
+            workspace.id,
+            owner.id,
+            size_bytes=size_bytes,
+        )
+
+
+def test_failure_rolls_back_pending_file_record(session, workspace_members):
+    workspace, owner, _, _ = workspace_members
+    session.add(
+        SharedFile(
+            workspace=workspace,
+            uploader=owner,
+            original_filename="pending.txt",
+            stored_filename="pending.txt",
+            relative_path="workspaces/1/files/pending.txt",
+            size_bytes=10,
+        )
+    )
+
+    with pytest.raises(InvalidFileMetadataError):
+        create_valid_record(
+            session,
+            workspace.id,
+            owner.id,
+            original_filename="   ",
+        )
+
+    assert list(session.scalars(select(SharedFile))) == []

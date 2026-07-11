@@ -1,0 +1,134 @@
+from pathlib import PurePosixPath, PureWindowsPath
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from src.models import SharedFile, User, Workspace, WorkspaceMember
+
+
+class FileServiceError(Exception):
+    """共享文件服务的基础业务异常。"""
+
+
+class InvalidFileMetadataError(FileServiceError):
+    """共享文件元数据无效。"""
+
+
+class FileWorkspaceNotFoundError(FileServiceError):
+    """目标 Workspace 不存在。"""
+
+
+class FileUploaderNotFoundError(FileServiceError):
+    """上传用户不存在。"""
+
+
+class FileMembershipRequiredError(FileServiceError):
+    """上传用户必须是目标 Workspace 成员。"""
+
+
+def _normalize_required_text(value: str, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise InvalidFileMetadataError(f"{field_name} 必须是字符串。")
+
+    normalized_value = value.strip()
+    if not normalized_value:
+        raise InvalidFileMetadataError(f"{field_name} 不能为空。")
+    return normalized_value
+
+
+def _validate_stored_filename(stored_filename: str) -> None:
+    if "/" in stored_filename or "\\" in stored_filename:
+        raise InvalidFileMetadataError(
+            "stored_filename 不能包含目录分隔符。"
+        )
+
+
+def _validate_relative_path(relative_path: str) -> None:
+    posix_path = PurePosixPath(relative_path)
+    windows_path = PureWindowsPath(relative_path)
+
+    if (
+        posix_path.is_absolute()
+        or windows_path.is_absolute()
+        or windows_path.drive
+    ):
+        raise InvalidFileMetadataError(
+            "relative_path 必须是相对于 storage 根目录的路径。"
+        )
+
+    if ".." in posix_path.parts or ".." in windows_path.parts:
+        raise InvalidFileMetadataError(
+            "relative_path 不能包含上级目录片段。"
+        )
+
+
+def _validate_size_bytes(size_bytes: int) -> None:
+    if (
+        isinstance(size_bytes, bool)
+        or not isinstance(size_bytes, int)
+        or size_bytes < 0
+    ):
+        raise InvalidFileMetadataError(
+            "size_bytes 必须是大于或等于 0 的整数。"
+        )
+
+
+def create_file_record(
+    session: Session,
+    workspace_id: int,
+    uploader_user_id: int,
+    original_filename: str,
+    stored_filename: str,
+    relative_path: str,
+    size_bytes: int,
+) -> SharedFile:
+    try:
+        workspace = session.get(Workspace, workspace_id)
+        if workspace is None:
+            raise FileWorkspaceNotFoundError("Workspace 不存在。")
+
+        uploader = session.get(User, uploader_user_id)
+        if uploader is None:
+            raise FileUploaderNotFoundError("上传用户不存在。")
+
+        membership_statement = select(WorkspaceMember).where(
+            WorkspaceMember.workspace_id == workspace_id,
+            WorkspaceMember.user_id == uploader_user_id,
+        )
+        if session.scalar(membership_statement) is None:
+            raise FileMembershipRequiredError(
+                "上传用户不是目标 Workspace 的成员。"
+            )
+
+        normalized_original_filename = _normalize_required_text(
+            original_filename,
+            "original_filename",
+        )
+        normalized_stored_filename = _normalize_required_text(
+            stored_filename,
+            "stored_filename",
+        )
+        _validate_stored_filename(normalized_stored_filename)
+
+        normalized_relative_path = _normalize_required_text(
+            relative_path,
+            "relative_path",
+        )
+        _validate_relative_path(normalized_relative_path)
+        _validate_size_bytes(size_bytes)
+
+        shared_file = SharedFile(
+            workspace=workspace,
+            uploader=uploader,
+            original_filename=normalized_original_filename,
+            stored_filename=normalized_stored_filename,
+            relative_path=normalized_relative_path,
+            size_bytes=size_bytes,
+        )
+        session.add(shared_file)
+        session.commit()
+        session.refresh(shared_file)
+        return shared_file
+    except Exception:
+        session.rollback()
+        raise
