@@ -4,7 +4,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.db import create_engine_for_url, initialize_database, seed_demo_users
-from src.models import SharedFile, User, Workspace, WorkspaceMember
+from src.models import (
+    SharedFile,
+    User,
+    Workspace,
+    WorkspaceMember,
+    WorkspaceSystemPrompt,
+)
 
 
 @pytest.fixture
@@ -194,3 +200,59 @@ def test_workspace_member_role_rejects_invalid_value(database_engine):
 
         with pytest.raises(IntegrityError):
             session.commit()
+
+
+def test_workspace_system_prompt_relationships_and_persistence(
+    database_engine,
+):
+    with Session(database_engine) as session:
+        creator = User(display_name="Prompt Workspace Creator")
+        updated_by_user = User(display_name="Prompt Editor")
+        workspace = Workspace(name="Prompt Workspace", creator=creator)
+        workspace_without_prompt = Workspace(
+            name="Workspace Without Prompt",
+            creator=creator,
+        )
+        session.add_all(
+            [
+                workspace,
+                workspace_without_prompt,
+                updated_by_user,
+            ]
+        )
+        session.flush()
+
+        prompt = WorkspaceSystemPrompt(
+            workspace_id=workspace.id,
+            content="Answer with concise, evidence-based guidance.",
+            updated_by_user_id=updated_by_user.id,
+        )
+        session.add(prompt)
+        session.commit()
+
+        workspace_id = workspace.id
+        workspace_without_prompt_id = workspace_without_prompt.id
+        updated_by_user_id = updated_by_user.id
+        session.expunge_all()
+
+        reloaded_workspace = session.get(Workspace, workspace_id)
+        reloaded_prompt = session.get(WorkspaceSystemPrompt, workspace_id)
+        reloaded_updated_by = session.get(User, updated_by_user_id)
+        reloaded_workspace_without_prompt = session.get(
+            Workspace,
+            workspace_without_prompt_id,
+        )
+
+        assert reloaded_prompt is not None
+        assert reloaded_prompt.workspace_id == workspace_id
+        assert reloaded_prompt.content == (
+            "Answer with concise, evidence-based guidance."
+        )
+        assert reloaded_prompt.updated_by_user_id == updated_by_user_id
+        assert reloaded_prompt.created_at is not None
+        assert reloaded_prompt.updated_at is not None
+        assert reloaded_workspace.system_prompt is reloaded_prompt
+        assert reloaded_prompt.workspace is reloaded_workspace
+        assert reloaded_prompt.updated_by is reloaded_updated_by
+        assert reloaded_prompt in reloaded_updated_by.updated_system_prompts
+        assert reloaded_workspace_without_prompt.system_prompt is None

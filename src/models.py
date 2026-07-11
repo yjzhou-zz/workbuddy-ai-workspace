@@ -39,6 +39,9 @@ class User(Base):
     uploaded_files: Mapped[list["SharedFile"]] = relationship(
         back_populates="uploader",
     )
+    updated_system_prompts: Mapped[list["WorkspaceSystemPrompt"]] = (
+        relationship(back_populates="updated_by")
+    )
 
 
 class Workspace(Base):
@@ -63,6 +66,12 @@ class Workspace(Base):
         back_populates="workspace",
         cascade="all, delete-orphan",
         passive_deletes=True,
+    )
+    system_prompt: Mapped["WorkspaceSystemPrompt | None"] = relationship(
+        back_populates="workspace",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        uselist=False,
     )
 
 
@@ -141,4 +150,11 @@ class WorkspaceSystemPrompt(Base):
         nullable=False,
         default=utc_now,
         onupdate=utc_now,
+    )
+
+    workspace: Mapped[Workspace] = relationship(
+        back_populates="system_prompt"
+    )
+    updated_by: Mapped[User] = relationship(
+        back_populates="updated_system_prompts"
     )
