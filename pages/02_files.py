@@ -5,13 +5,16 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from src.db import SessionLocal
 from src.file_service import (
+    FileCleanupError,
     FileMembershipRequiredError,
+    FileOwnerPermissionRequiredError,
     FileServiceError,
     FileUserNotFoundError,
     FileWorkspaceNotFoundError,
     SharedFileNotFoundError,
     UploadCompensationError,
     create_shared_file_from_upload,
+    delete_shared_file,
     get_file_for_workspace,
     list_files_for_workspace,
 )
@@ -25,7 +28,11 @@ from src.storage_service import (
     UnsupportedFileTypeError,
     read_stored_file,
 )
-from src.workspace_service import WorkspaceServiceError, get_workspace_for_user
+from src.workspace_service import (
+    WorkspaceServiceError,
+    get_workspace_for_user,
+    get_workspace_membership,
+)
 
 
 MIME_TYPES = {
@@ -67,7 +74,20 @@ try:
             current_workspace_id,
             current_user_id,
         )
+        current_membership = get_workspace_membership(
+            session,
+            workspace_id=current_workspace_id,
+            user_id=current_user_id,
+        )
+        if current_membership is None:
+            st.session_state["current_workspace_id"] = None
+            st.error(
+                "The selected Workspace is unavailable or access was denied."
+            )
+            st.stop()
+
         workspace_name = current_workspace.name
+        current_role = current_membership.role
 
         st.subheader(workspace_name)
         st.markdown("### Upload a shared file")
@@ -117,7 +137,7 @@ try:
                         f'File "{created_file.original_filename}" uploaded.'
                     )
 
-        # 上传处理完成后查询，只把列表结果中的 file_id 用作下载标识。
+        # 上传处理完成后查询，只把列表结果中的 file_id 用作操作标识。
         shared_files = list_files_for_workspace(
             session,
             current_workspace.id,
@@ -140,6 +160,7 @@ try:
                 FileMembershipRequiredError,
             ):
                 st.session_state["current_workspace_id"] = None
+                st.session_state.pop("pending_delete_file_id", None)
                 st.error(
                     "The selected Workspace is unavailable or access was denied."
                 )
@@ -212,10 +233,12 @@ try:
             )
 except WorkspaceServiceError:
     st.session_state["current_workspace_id"] = None
+    st.session_state.pop("pending_delete_file_id", None)
     st.error("The selected Workspace is unavailable or access was denied.")
     st.stop()
 except FileServiceError:
     st.session_state["current_workspace_id"] = None
+    st.session_state.pop("pending_delete_file_id", None)
     st.error("Shared files are unavailable for the selected Workspace.")
     st.stop()
 except SQLAlchemyError:
@@ -225,18 +248,107 @@ except SQLAlchemyError:
 st.metric("Shared file count", len(file_rows))
 
 if not file_rows:
+    st.session_state.pop("pending_delete_file_id", None)
     st.info("No shared files have been uploaded to this Workspace.")
     st.stop()
 
-header_columns = st.columns([3, 2, 1, 2, 1.5])
-for column, label in zip(
-    header_columns,
-    ["Filename", "Uploaded By", "Size", "Uploaded At", "Download"],
+current_file_ids = {file_row["id"] for file_row in file_rows}
+pending_delete_file_id = st.session_state.get("pending_delete_file_id")
+if (
+    current_role != "owner"
+    or not isinstance(pending_delete_file_id, int)
+    or pending_delete_file_id not in current_file_ids
 ):
+    st.session_state.pop("pending_delete_file_id", None)
+    pending_delete_file_id = None
+
+if current_role == "owner" and pending_delete_file_id is not None:
+    pending_file = next(
+        file_row
+        for file_row in file_rows
+        if file_row["id"] == pending_delete_file_id
+    )
+    st.warning(
+        f'Delete "{pending_file["original_filename"]}" permanently? '
+        "This action cannot be undone."
+    )
+    confirm_column, cancel_column = st.columns(2)
+
+    if confirm_column.button(
+        "Confirm Delete",
+        key=f"confirm_delete_{pending_delete_file_id}",
+        type="primary",
+    ):
+        try:
+            with SessionLocal() as delete_session:
+                delete_shared_file(
+                    delete_session,
+                    workspace_id=current_workspace_id,
+                    file_id=pending_delete_file_id,
+                    requesting_user_id=current_user_id,
+                )
+        except FileOwnerPermissionRequiredError:
+            st.session_state.pop("pending_delete_file_id", None)
+            with SessionLocal() as role_session:
+                refreshed_membership = get_workspace_membership(
+                    role_session,
+                    workspace_id=current_workspace_id,
+                    user_id=current_user_id,
+                )
+                current_role = (
+                    refreshed_membership.role
+                    if refreshed_membership is not None
+                    else None
+                )
+            st.error("Owner permission is required to delete shared files.")
+        except (
+            FileMembershipRequiredError,
+            FileUserNotFoundError,
+            FileWorkspaceNotFoundError,
+        ):
+            st.session_state.pop("pending_delete_file_id", None)
+            st.session_state["current_workspace_id"] = None
+            st.error(
+                "The selected Workspace is unavailable or access was denied."
+            )
+            st.stop()
+        except SharedFileNotFoundError:
+            st.session_state.pop("pending_delete_file_id", None)
+            st.warning("The selected file is no longer available.")
+            st.rerun()
+        except FileCleanupError:
+            st.session_state.pop("pending_delete_file_id", None)
+            st.warning(
+                "The file metadata was deleted, but storage cleanup may "
+                "require administrator attention."
+            )
+            st.rerun()
+        except SQLAlchemyError:
+            st.error("The file could not be deleted. Please try again.")
+        else:
+            st.session_state.pop("pending_delete_file_id", None)
+            st.success("The shared file was deleted.")
+            st.rerun()
+
+    if cancel_column.button(
+        "Cancel",
+        key=f"cancel_delete_{pending_delete_file_id}",
+    ):
+        st.session_state.pop("pending_delete_file_id", None)
+        st.rerun()
+
+column_widths = [3, 2, 1, 2, 1.5]
+header_labels = ["Filename", "Uploaded By", "Size", "Uploaded At", "Download"]
+if current_role == "owner":
+    column_widths.append(1)
+    header_labels.append("Delete")
+
+header_columns = st.columns(column_widths)
+for column, label in zip(header_columns, header_labels):
     column.markdown(f"**{label}**")
 
 for file_row in file_rows:
-    columns = st.columns([3, 2, 1, 2, 1.5])
+    columns = st.columns(column_widths)
     columns[0].write(file_row["original_filename"])
     columns[1].write(file_row["uploader_name"])
     columns[2].write(format_file_size(file_row["size_bytes"]))
@@ -252,3 +364,11 @@ for file_row in file_rows:
             mime=file_row["mime_type"],
             key=f'download_file_{file_row["id"]}',
         )
+
+    if current_role == "owner":
+        if columns[5].button(
+            "Delete",
+            key=f'delete_file_{file_row["id"]}',
+        ):
+            st.session_state["pending_delete_file_id"] = file_row["id"]
+            st.rerun()
