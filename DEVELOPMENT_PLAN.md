@@ -114,9 +114,33 @@ requirements.txt
 
 ## Phase 3: Shared System Prompt
 
-- Persist one shared System Prompt per Workspace.
-- Provide Workspace-scoped view and update controls.
-- **Acceptance:** Members share the same prompt; values survive refresh and restart; Workspaces remain isolated.
+**Status: Complete.**
+
+**Completed scope:**
+
+- Persist `WorkspaceSystemPrompt` with a one-to-one `Workspace.system_prompt` relationship; `workspace_id` is the primary key, so each Workspace has at most one shared Prompt.
+- Record `created_at`, `updated_at`, and `updated_by_user_id`; updates preserve creation time and identify the latest editor.
+- Provide Workspace-scoped `get_workspace_system_prompt()`, `set_workspace_system_prompt()`, and `clear_workspace_system_prompt()` services.
+- Enforce a maximum normalized Prompt length of 20,000 characters.
+- Keep all reads and writes isolated by `workspace_id`; non-members cannot access another Workspace's Prompt.
+
+**Permissions:**
+
+- Owners can view, create, update, and clear the shared System Prompt.
+- Members can view the same shared Prompt but cannot modify or clear it.
+- Non-members are rejected. Service-layer operations revalidate the current User, Workspace, Membership, and Owner role instead of trusting page state.
+
+**System Prompt page:**
+
+- `pages/03_system_prompt.py` provides shared read-only display for Owners and Members.
+- Owners receive editing and save controls plus a separate, irreversible-clear confirmation flow; Members receive no write controls.
+- Editor and pending-clear state are scoped to the current Workspace ID and are cleared or separated when the Workspace changes.
+
+**Acceptance results:**
+
+- Automated: full suite `263 passed`; `compileall` passed.
+- Manual System Prompt acceptance passed, including Owner create/edit/confirmed clear, Member read-only behavior, and Workspace state isolation.
+- Phase 3 does not call an LLM. Phase 4 will consume the shared Prompt for AI Chat, but that integration is outside Phase 3.
 
 ## Phase 4: AI Chat and File Retrieval
 
