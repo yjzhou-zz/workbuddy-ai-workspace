@@ -1,13 +1,17 @@
 import pytest
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from src.db import create_engine_for_url, initialize_database
 from src.models import User, Workspace, WorkspaceMember, WorkspaceSystemPrompt
 from src.system_prompt_service import (
     SystemPromptMembershipRequiredError,
+    SystemPromptContentRequiredError,
+    SystemPromptOwnerPermissionRequiredError,
     SystemPromptUserNotFoundError,
     SystemPromptWorkspaceNotFoundError,
     get_workspace_system_prompt,
+    set_workspace_system_prompt,
 )
 
 
@@ -145,3 +149,181 @@ def test_workspace_system_prompt_query_does_not_cross_workspaces(
     assert result_a is prompt_a
     assert result_b is prompt_b
     assert result_a.workspace_id != result_b.workspace_id
+
+
+def test_owner_can_create_workspace_system_prompt(
+    session,
+    workspace_context,
+):
+    workspace, owner, _, _ = workspace_context
+
+    result = set_workspace_system_prompt(
+        session,
+        workspace.id,
+        owner.id,
+        "  Owner-created prompt  ",
+    )
+
+    assert result.workspace_id == workspace.id
+    assert result.content == "Owner-created prompt"
+    assert result.updated_by_user_id == owner.id
+    assert session.get(WorkspaceSystemPrompt, workspace.id) is result
+
+
+def test_owner_updates_existing_prompt_without_creating_second_record(
+    session,
+    workspace_context,
+):
+    workspace, owner, _, _ = workspace_context
+    original = create_prompt(session, workspace, owner, "Original prompt")
+
+    result = set_workspace_system_prompt(
+        session,
+        workspace.id,
+        owner.id,
+        "Updated prompt",
+    )
+
+    prompt_count = session.scalar(
+        select(func.count()).select_from(WorkspaceSystemPrompt)
+    )
+    assert result is original
+    assert result.content == "Updated prompt"
+    assert prompt_count == 1
+
+
+def test_prompt_update_records_new_owner_as_updated_by(
+    session,
+    workspace_context,
+):
+    workspace, owner, _, _ = workspace_context
+    second_owner = User(display_name="Second System Prompt Owner")
+    workspace.memberships.append(
+        WorkspaceMember(user=second_owner, role="owner")
+    )
+    session.add(second_owner)
+    session.commit()
+    create_prompt(session, workspace, owner, "Original owner prompt")
+
+    result = set_workspace_system_prompt(
+        session,
+        workspace.id,
+        second_owner.id,
+        "Second owner prompt",
+    )
+
+    assert result.updated_by_user_id == second_owner.id
+    assert result.updated_by is second_owner
+
+
+def test_member_cannot_update_prompt_and_original_content_is_unchanged(
+    session,
+    workspace_context,
+):
+    workspace, owner, member, _ = workspace_context
+    create_prompt(session, workspace, owner, "Protected prompt")
+
+    with pytest.raises(SystemPromptOwnerPermissionRequiredError):
+        set_workspace_system_prompt(
+            session,
+            workspace.id,
+            member.id,
+            "Unauthorized update",
+        )
+
+    stored_prompt = session.get(WorkspaceSystemPrompt, workspace.id)
+    assert stored_prompt.content == "Protected prompt"
+    assert stored_prompt.updated_by_user_id == owner.id
+
+
+def test_non_member_cannot_set_workspace_system_prompt(
+    session,
+    workspace_context,
+):
+    workspace, _, _, non_member = workspace_context
+
+    with pytest.raises(SystemPromptMembershipRequiredError):
+        set_workspace_system_prompt(
+            session,
+            workspace.id,
+            non_member.id,
+            "Unauthorized prompt",
+        )
+
+    assert session.get(WorkspaceSystemPrompt, workspace.id) is None
+
+
+@pytest.mark.parametrize("content", ["", "   ", "\t\n"])
+def test_blank_system_prompt_content_is_rejected(
+    session,
+    workspace_context,
+    content,
+):
+    workspace, owner, _, _ = workspace_context
+
+    with pytest.raises(SystemPromptContentRequiredError):
+        set_workspace_system_prompt(
+            session,
+            workspace.id,
+            owner.id,
+            content,
+        )
+
+    assert session.get(WorkspaceSystemPrompt, workspace.id) is None
+
+
+def test_unknown_user_cannot_set_workspace_system_prompt(
+    session,
+    workspace_context,
+):
+    workspace, _, _, _ = workspace_context
+
+    with pytest.raises(SystemPromptUserNotFoundError):
+        set_workspace_system_prompt(
+            session,
+            workspace.id,
+            999999,
+            "Prompt content",
+        )
+
+
+def test_unknown_workspace_cannot_set_system_prompt(
+    session,
+    workspace_context,
+):
+    _, owner, _, _ = workspace_context
+
+    with pytest.raises(SystemPromptWorkspaceNotFoundError):
+        set_workspace_system_prompt(
+            session,
+            999999,
+            owner.id,
+            "Prompt content",
+        )
+
+
+def test_setting_prompt_does_not_affect_other_workspace(
+    session,
+    workspace_context,
+):
+    workspace_a, owner, _, _ = workspace_context
+    workspace_b = Workspace(name="Independent Prompt Workspace", creator=owner)
+    workspace_b.memberships.append(
+        WorkspaceMember(user=owner, role="owner")
+    )
+    session.add(workspace_b)
+    session.commit()
+    create_prompt(session, workspace_a, owner, "Workspace A prompt")
+    create_prompt(session, workspace_b, owner, "Workspace B prompt")
+
+    set_workspace_system_prompt(
+        session,
+        workspace_a.id,
+        owner.id,
+        "Updated Workspace A prompt",
+    )
+
+    prompt_a = session.get(WorkspaceSystemPrompt, workspace_a.id)
+    prompt_b = session.get(WorkspaceSystemPrompt, workspace_b.id)
+    assert prompt_a.content == "Updated Workspace A prompt"
+    assert prompt_b.content == "Workspace B prompt"
