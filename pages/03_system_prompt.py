@@ -9,6 +9,7 @@ from src.system_prompt_service import (
     SystemPromptServiceError,
     SystemPromptUserNotFoundError,
     SystemPromptWorkspaceNotFoundError,
+    clear_workspace_system_prompt,
     get_workspace_system_prompt,
     set_workspace_system_prompt,
 )
@@ -76,6 +77,21 @@ if prompt_content is None:
 else:
     st.code(prompt_content, language=None)
 
+pending_clear_workspace_id = st.session_state.get(
+    "pending_clear_system_prompt_workspace_id"
+)
+if (
+    current_role != "owner"
+    or prompt_content is None
+    or not isinstance(pending_clear_workspace_id, int)
+    or pending_clear_workspace_id != current_workspace_id
+):
+    st.session_state.pop(
+        "pending_clear_system_prompt_workspace_id",
+        None,
+    )
+    pending_clear_workspace_id = None
+
 if current_role == "owner":
     st.divider()
     st.subheader("Edit System Prompt")
@@ -128,4 +144,85 @@ if current_role == "owner":
             )
         else:
             st.success("The shared System Prompt was saved.")
+            st.rerun()
+
+    if prompt_content is not None and pending_clear_workspace_id is None:
+        if st.button(
+            "Clear Prompt",
+            key=f"clear_system_prompt_{current_workspace_id}",
+        ):
+            st.session_state[
+                "pending_clear_system_prompt_workspace_id"
+            ] = current_workspace_id
+            st.rerun()
+
+    if pending_clear_workspace_id == current_workspace_id:
+        st.warning(
+            "Clear this shared System Prompt permanently? "
+            "This action cannot be undone."
+        )
+        confirm_column, cancel_column = st.columns(2)
+
+        if confirm_column.button(
+            "Confirm Clear",
+            key=f"confirm_clear_system_prompt_{current_workspace_id}",
+            type="primary",
+        ):
+            try:
+                with SessionLocal() as clear_session:
+                    prompt_was_cleared = clear_workspace_system_prompt(
+                        clear_session,
+                        workspace_id=current_workspace_id,
+                        requesting_user_id=current_user_id,
+                    )
+            except SystemPromptOwnerPermissionRequiredError:
+                st.session_state.pop(
+                    "pending_clear_system_prompt_workspace_id",
+                    None,
+                )
+                st.error(
+                    "Owner permission is required to clear the shared "
+                    "System Prompt."
+                )
+            except (
+                SystemPromptMembershipRequiredError,
+                SystemPromptUserNotFoundError,
+                SystemPromptWorkspaceNotFoundError,
+            ):
+                st.session_state.pop(
+                    "pending_clear_system_prompt_workspace_id",
+                    None,
+                )
+                st.session_state["current_workspace_id"] = None
+                st.error(
+                    "The selected Workspace is unavailable or access was "
+                    "denied."
+                )
+                st.stop()
+            except SystemPromptServiceError:
+                st.error("The shared System Prompt could not be cleared.")
+            except SQLAlchemyError:
+                st.error(
+                    "The shared System Prompt could not be cleared. "
+                    "Please try again."
+                )
+            else:
+                st.session_state.pop(
+                    "pending_clear_system_prompt_workspace_id",
+                    None,
+                )
+                if prompt_was_cleared:
+                    st.success("The shared System Prompt was cleared.")
+                else:
+                    st.info("The shared System Prompt is already clear.")
+                st.rerun()
+
+        if cancel_column.button(
+            "Cancel",
+            key=f"cancel_clear_system_prompt_{current_workspace_id}",
+        ):
+            st.session_state.pop(
+                "pending_clear_system_prompt_workspace_id",
+                None,
+            )
             st.rerun()
