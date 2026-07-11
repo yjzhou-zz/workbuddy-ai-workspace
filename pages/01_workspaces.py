@@ -1,9 +1,7 @@
 import streamlit as st
-from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.db import SessionLocal
-from src.models import User
 from src.workspace_service import (
     InvalidWorkspaceNameError,
     MembershipRequiredError,
@@ -12,6 +10,7 @@ from src.workspace_service import (
     create_workspace,
     get_workspace_for_user,
     get_workspace_membership,
+    list_users,
     list_workspace_members,
     list_workspaces_for_user,
 )
@@ -20,7 +19,7 @@ from src.workspace_service import (
 st.title("Workspaces")
 
 with SessionLocal() as session:
-    users = list(session.scalars(select(User).order_by(User.id)))
+    users = list_users(session)
 
     if not users:
         st.error("未找到演示用户，请先从首页初始化应用。")
@@ -41,7 +40,7 @@ with SessionLocal() as session:
     st.session_state["current_user_id"] = selected_user_id
 
     # 用户切换后始终按 ID 重新读取用户，不在 session_state 保存 ORM 对象。
-    current_user = session.get(User, selected_user_id)
+    current_user = next(user for user in users if user.id == selected_user_id)
 
     st.subheader(f"当前用户：{current_user.display_name}")
     st.write(f"用户 ID：{current_user.id}")

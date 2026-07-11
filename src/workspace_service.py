@@ -64,6 +64,11 @@ def create_workspace(
         raise
 
 
+def list_users(session: Session) -> list[User]:
+    statement = select(User).order_by(User.id)
+    return list(session.scalars(statement))
+
+
 def list_workspaces_for_user(
     session: Session,
     user_id: int,

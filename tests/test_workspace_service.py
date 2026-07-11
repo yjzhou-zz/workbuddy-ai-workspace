@@ -15,6 +15,7 @@ from src.workspace_service import (
     create_workspace,
     get_workspace_for_user,
     get_workspace_membership,
+    list_users,
     list_workspace_members,
     list_workspaces_for_user,
 )
@@ -261,3 +262,26 @@ def test_workspace_member_lists_are_isolated(session):
         first_owner.id,
         first_member.id,
     }
+
+def test_list_users_returns_zhang_san_and_li_si(session):
+    create_user(session, "张三")
+    create_user(session, "李四")
+
+    users = list_users(session)
+
+    assert [user.display_name for user in users] == ["张三", "李四"]
+
+
+def test_list_users_orders_by_user_id(session):
+    second_user = User(id=20, display_name="李四")
+    first_user = User(id=10, display_name="张三")
+    session.add_all([second_user, first_user])
+    session.commit()
+
+    users = list_users(session)
+
+    assert [user.id for user in users] == [10, 20]
+
+
+def test_list_users_returns_empty_list_when_no_users(session):
+    assert list_users(session) == []
