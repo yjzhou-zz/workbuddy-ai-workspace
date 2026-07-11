@@ -42,6 +42,41 @@ requirements.txt
 
 ## Phase 2: Shared Files
 
+**Status: Complete.**
+
+**Completed scope:**
+
+- Persist `SharedFile` metadata and store files in isolated `storage/workspaces/<workspace_id>/files/` directories.
+- Upload PDF, TXT, and Markdown files; list Workspace files with uploader, upload time, and file size; download files safely.
+- Allow only Workspace Owners to delete files, with a confirmation step before deletion.
+- Isolate file listing, reads, parsing, and deletion by `workspace_id`; cross-Workspace `file_id` access cannot read, parse, or delete a file.
+- Parse PDF bytes into ordered pages and authorize Workspace PDF reads and parsing through the service layer.
+
+**Permissions:**
+
+- Owners can upload, view, download, and delete files.
+- Members can upload, view, and download files, but cannot delete them.
+- Non-members cannot access Workspace files.
+- Page-level controls improve the user experience, while service-layer operations independently revalidate membership and Owner permission.
+
+**MVP parsing scope:**
+
+- Only PDF content is parsed during the MVP.
+- TXT and Markdown retain upload, listing, download, and Owner deletion; their content parsing is deferred until after the MVP.
+- The first Workspace Context and RAG implementation uses only parsed PDF text. TXT and Markdown parsing is not complete.
+
+**Acceptance results:**
+
+- Automated: document parser `29 passed`; document service `11 passed`; file service `75 passed`; storage service `75 passed`; full suite `226 passed`; `compileall` passed.
+- Manual Shared Files page acceptance passed: Owner upload, listing, download, and confirmed deletion; Member upload and download; no deletion control for Members; Workspace file-list isolation; pending deletion state does not carry across Workspace switches.
+
+**Known limitations:**
+
+- Parsing supports ordinary text PDFs only; OCR, scanned-document text recognition, images, and table structure extraction are not supported.
+- Password-protected PDFs cannot be decrypted.
+- TXT and Markdown do not enter Workspace Context or RAG.
+- Deletion is permanent with no recycle bin; bulk deletion and background orphan-file cleanup are not available.
+
 ### Phase 2A: SharedFile Metadata Model and Service
 
 - Add a `SharedFile` SQLAlchemy metadata model scoped by `workspace_id`.
@@ -66,7 +101,7 @@ requirements.txt
 
 - Create `pages/02_files.py`.
 - Upload supported files for the selected Workspace.
-- Display Workspace-shared metadata, upload details, and preview text.
+- Display Workspace-shared metadata, uploader, upload time, and file size.
 - Require a valid current user and Workspace membership before all operations.
 - **Acceptance:** Members of the same Workspace see the same file list; different Workspaces cannot see one another's files; upload errors are clear.
 
