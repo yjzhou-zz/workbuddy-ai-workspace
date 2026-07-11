@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from uuid import uuid4
 
@@ -124,3 +125,80 @@ def resolve_storage_path(
         ) from error
 
     return resolved_path
+
+MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class StoredFileResult:
+    original_filename: str
+    stored_filename: str
+    relative_path: str
+    size_bytes: int
+    absolute_path: Path
+
+
+class InvalidFileContentError(StorageServiceError):
+    """上传文件内容无效。"""
+
+
+class FileTooLargeError(StorageServiceError):
+    """上传文件超过大小限制。"""
+
+
+class StorageFileAlreadyExistsError(StorageServiceError):
+    """目标存储文件已经存在。"""
+
+
+class StorageWriteError(StorageServiceError):
+    """上传文件写入失败。"""
+
+
+def save_uploaded_file(
+    workspace_id: int,
+    original_filename: str,
+    content: bytes | bytearray,
+    storage_root: str | Path | None = None,
+) -> StoredFileResult:
+    if not isinstance(content, (bytes, bytearray)):
+        raise InvalidFileContentError("content 必须是 bytes 或 bytearray。")
+
+    file_content = bytes(content)
+    if not file_content:
+        raise InvalidFileContentError("上传文件内容不能为空。")
+    if len(file_content) > MAX_FILE_SIZE_BYTES:
+        raise FileTooLargeError("上传文件不能超过 20 MB。")
+
+    normalized_original_filename = (
+        original_filename.strip()
+        if isinstance(original_filename, str)
+        else original_filename
+    )
+    stored_filename = generate_stored_filename(original_filename)
+    relative_path = build_relative_file_path(workspace_id, stored_filename)
+    absolute_path = resolve_storage_path(relative_path, storage_root)
+
+    try:
+        absolute_path.parent.mkdir(parents=True, exist_ok=True)
+        with absolute_path.open("xb") as target_file:
+            written_size = target_file.write(file_content)
+            if written_size != len(file_content):
+                raise OSError("incomplete storage write")
+    except FileExistsError as error:
+        raise StorageFileAlreadyExistsError(
+            "目标存储文件已经存在。"
+        ) from error
+    except Exception as error:
+        try:
+            absolute_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise StorageWriteError("上传文件写入失败。") from error
+
+    return StoredFileResult(
+        original_filename=normalized_original_filename,
+        stored_filename=stored_filename,
+        relative_path=relative_path,
+        size_bytes=len(file_content),
+        absolute_path=absolute_path,
+    )

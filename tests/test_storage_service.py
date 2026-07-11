@@ -3,12 +3,18 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import pytest
 
 from src.storage_service import (
+    MAX_FILE_SIZE_BYTES,
+    FileTooLargeError,
+    InvalidFileContentError,
     InvalidStorageFilenameError,
     InvalidWorkspaceStoragePathError,
+    StorageFileAlreadyExistsError,
+    StorageWriteError,
     UnsupportedFileTypeError,
     build_relative_file_path,
     generate_stored_filename,
     resolve_storage_path,
+    save_uploaded_file,
 )
 
 
@@ -170,3 +176,156 @@ def test_path_functions_do_not_create_directories_or_files(tmp_path):
 
     assert not storage_root.exists()
     assert not resolved_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("original_filename", "content"),
+    [
+        ("report.pdf", b"%PDF-test"),
+        ("notes.txt", b"plain text"),
+        ("README.md", b"# Markdown"),
+    ],
+)
+def test_save_uploaded_file_writes_supported_content(
+    tmp_path,
+    original_filename,
+    content,
+):
+    result = save_uploaded_file(1, original_filename, content, tmp_path)
+
+    assert result.absolute_path.read_bytes() == content
+
+
+def test_saved_file_size_matches_content_length(tmp_path):
+    content = b"file content"
+    result = save_uploaded_file(1, "notes.txt", content, tmp_path)
+    assert result.size_bytes == len(content)
+
+
+def test_saved_relative_path_uses_posix_style(tmp_path):
+    result = save_uploaded_file(1, "report.pdf", b"content", tmp_path)
+
+    assert result.relative_path == (
+        f"workspaces/1/files/{result.stored_filename}"
+    )
+    assert "\\" not in result.relative_path
+
+
+def test_saved_absolute_path_stays_inside_storage_root(tmp_path):
+    result = save_uploaded_file(1, "report.pdf", b"content", tmp_path)
+    assert result.absolute_path.is_relative_to(tmp_path.resolve())
+
+
+def test_save_creates_workspace_files_directory(tmp_path):
+    result = save_uploaded_file(7, "report.pdf", b"content", tmp_path)
+
+    assert result.absolute_path.parent == (
+        tmp_path / "workspaces" / "7" / "files"
+    )
+    assert result.absolute_path.parent.is_dir()
+
+
+def test_different_workspaces_save_to_different_directories(tmp_path):
+    first = save_uploaded_file(1, "report.pdf", b"first", tmp_path)
+    second = save_uploaded_file(2, "report.pdf", b"second", tmp_path)
+
+    assert first.absolute_path.parent != second.absolute_path.parent
+    assert first.absolute_path.parts[-3] == "1"
+    assert second.absolute_path.parts[-3] == "2"
+
+
+def test_same_original_filename_generates_different_files(tmp_path):
+    first = save_uploaded_file(1, "report.pdf", b"first", tmp_path)
+    second = save_uploaded_file(1, "report.pdf", b"second", tmp_path)
+
+    assert first.stored_filename != second.stored_filename
+    assert first.absolute_path != second.absolute_path
+
+
+def test_saved_file_content_exactly_matches_input(tmp_path):
+    content = bytes(range(256))
+    result = save_uploaded_file(1, "data.txt", content, tmp_path)
+    assert result.absolute_path.read_bytes() == content
+
+
+def test_bytearray_content_is_saved_as_bytes(tmp_path):
+    content = bytearray(b"mutable input")
+    result = save_uploaded_file(1, "notes.txt", content, tmp_path)
+
+    assert result.absolute_path.read_bytes() == bytes(content)
+    assert result.size_bytes == len(content)
+
+
+@pytest.mark.parametrize("content", [b"", bytearray()])
+def test_empty_content_is_rejected(tmp_path, content):
+    with pytest.raises(InvalidFileContentError):
+        save_uploaded_file(1, "notes.txt", content, tmp_path)
+
+
+@pytest.mark.parametrize("content", ["text", None, 123, memoryview(b"x")])
+def test_non_bytes_content_is_rejected(tmp_path, content):
+    with pytest.raises(InvalidFileContentError):
+        save_uploaded_file(1, "notes.txt", content, tmp_path)
+
+
+def test_file_larger_than_limit_is_rejected(tmp_path):
+    content = b"x" * (MAX_FILE_SIZE_BYTES + 1)
+
+    with pytest.raises(FileTooLargeError):
+        save_uploaded_file(1, "large.pdf", content, tmp_path)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_unsupported_extension_is_rejected_when_saving(tmp_path):
+    with pytest.raises(UnsupportedFileTypeError):
+        save_uploaded_file(1, "archive.zip", b"content", tmp_path)
+
+
+def test_existing_target_is_not_overwritten(tmp_path, monkeypatch):
+    class FixedUuid:
+        hex = "a" * 32
+
+    monkeypatch.setattr("src.storage_service.uuid4", lambda: FixedUuid())
+    first = save_uploaded_file(1, "report.pdf", b"original", tmp_path)
+
+    with pytest.raises(StorageFileAlreadyExistsError):
+        save_uploaded_file(1, "report.pdf", b"replacement", tmp_path)
+
+    assert first.absolute_path.read_bytes() == b"original"
+
+
+def test_write_error_removes_partial_target(tmp_path, monkeypatch):
+    original_open = Path.open
+    attempted_path = None
+
+    def failing_open(path, mode="r", *args, **kwargs):
+        nonlocal attempted_path
+        attempted_path = path
+        handle = original_open(path, mode, *args, **kwargs)
+        handle.write(b"partial")
+        handle.close()
+        raise OSError("simulated write failure")
+
+    monkeypatch.setattr(Path, "open", failing_open)
+
+    with pytest.raises(StorageWriteError) as error_info:
+        save_uploaded_file(1, "report.pdf", b"complete", tmp_path)
+
+    assert error_info.value.__cause__ is not None
+    assert attempted_path is not None
+    assert not attempted_path.exists()
+    assert attempted_path.parent.is_dir()
+
+
+def test_save_does_not_create_runtime_database(tmp_path, monkeypatch):
+    isolated_storage = tmp_path / "storage"
+    monkeypatch.setattr(
+        "src.storage_service.DEFAULT_STORAGE_ROOT",
+        isolated_storage,
+    )
+
+    result = save_uploaded_file(1, "notes.txt", b"content")
+
+    assert result.absolute_path.exists()
+    assert not (isolated_storage / "team_workspace.db").exists()
