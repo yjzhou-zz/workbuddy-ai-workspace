@@ -5,6 +5,8 @@ from sqlalchemy.orm import Session
 from src.db import create_engine_for_url, initialize_database
 from src.models import User, Workspace, WorkspaceMember, WorkspaceSystemPrompt
 from src.system_prompt_service import (
+    MAX_SYSTEM_PROMPT_LENGTH,
+    SystemPromptContentTooLongError,
     SystemPromptMembershipRequiredError,
     SystemPromptContentRequiredError,
     SystemPromptOwnerPermissionRequiredError,
@@ -453,4 +455,95 @@ def test_clearing_prompt_does_not_affect_other_workspace(
     assert result is True
     assert session.get(WorkspaceSystemPrompt, workspace_a.id) is None
     assert session.get(WorkspaceSystemPrompt, workspace_b.id) is prompt_b
+    assert prompt_b.content == "Workspace B prompt"
+
+
+def test_system_prompt_at_maximum_length_can_be_created(
+    session,
+    workspace_context,
+):
+    workspace, owner, _, _ = workspace_context
+    content = "x" * MAX_SYSTEM_PROMPT_LENGTH
+
+    result = set_workspace_system_prompt(
+        session,
+        workspace.id,
+        owner.id,
+        content,
+    )
+
+    assert result.content == content
+    assert len(result.content) == MAX_SYSTEM_PROMPT_LENGTH
+
+
+def test_system_prompt_over_maximum_length_is_rejected_and_session_usable(
+    session,
+    workspace_context,
+):
+    workspace, owner, _, _ = workspace_context
+    content = "x" * (MAX_SYSTEM_PROMPT_LENGTH + 1)
+
+    with pytest.raises(SystemPromptContentTooLongError):
+        set_workspace_system_prompt(
+            session,
+            workspace.id,
+            owner.id,
+            content,
+        )
+
+    assert session.get(Workspace, workspace.id) is workspace
+    assert session.get(WorkspaceSystemPrompt, workspace.id) is None
+
+
+def test_overlong_update_preserves_prompt_content_and_updated_by(
+    session,
+    workspace_context,
+):
+    workspace, owner, _, _ = workspace_context
+    second_owner = User(display_name="Length Limit Second Owner")
+    workspace.memberships.append(
+        WorkspaceMember(user=second_owner, role="owner")
+    )
+    session.add(second_owner)
+    session.commit()
+    prompt = create_prompt(session, workspace, owner, "Original content")
+
+    with pytest.raises(SystemPromptContentTooLongError):
+        set_workspace_system_prompt(
+            session,
+            workspace.id,
+            second_owner.id,
+            "x" * (MAX_SYSTEM_PROMPT_LENGTH + 1),
+        )
+
+    session.refresh(prompt)
+    assert prompt.content == "Original content"
+    assert prompt.updated_by_user_id == owner.id
+
+
+def test_overlong_prompt_rejection_does_not_affect_other_workspace(
+    session,
+    workspace_context,
+):
+    workspace_a, owner, _, _ = workspace_context
+    workspace_b = Workspace(name="Length-isolated Workspace", creator=owner)
+    workspace_b.memberships.append(
+        WorkspaceMember(user=owner, role="owner")
+    )
+    session.add(workspace_b)
+    session.commit()
+    prompt_a = create_prompt(session, workspace_a, owner, "Workspace A prompt")
+    prompt_b = create_prompt(session, workspace_b, owner, "Workspace B prompt")
+
+    with pytest.raises(SystemPromptContentTooLongError):
+        set_workspace_system_prompt(
+            session,
+            workspace_a.id,
+            owner.id,
+            "x" * (MAX_SYSTEM_PROMPT_LENGTH + 1),
+        )
+
+    session.refresh(prompt_a)
+    session.refresh(prompt_b)
+    assert prompt_a.content == "Workspace A prompt"
     assert prompt_b.content == "Workspace B prompt"

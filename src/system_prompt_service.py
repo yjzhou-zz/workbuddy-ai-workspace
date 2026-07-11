@@ -6,6 +6,9 @@ from src.models import User, Workspace, WorkspaceSystemPrompt
 from src.workspace_service import get_workspace_membership
 
 
+MAX_SYSTEM_PROMPT_LENGTH = 20_000
+
+
 class SystemPromptServiceError(Exception):
     """Base error for Workspace System Prompt operations."""
 
@@ -28,6 +31,10 @@ class SystemPromptOwnerPermissionRequiredError(SystemPromptServiceError):
 
 class SystemPromptContentRequiredError(SystemPromptServiceError):
     """Raised when System Prompt content is blank or invalid."""
+
+
+class SystemPromptContentTooLongError(SystemPromptServiceError):
+    """Raised when System Prompt content exceeds the maximum length."""
 
 
 def get_workspace_system_prompt(
@@ -99,6 +106,10 @@ def set_workspace_system_prompt(
             "System Prompt content is required."
         )
     normalized_content = content.strip()
+    if len(normalized_content) > MAX_SYSTEM_PROMPT_LENGTH:
+        raise SystemPromptContentTooLongError(
+            "System Prompt content exceeds the maximum length."
+        )
 
     statement = select(WorkspaceSystemPrompt).where(
         WorkspaceSystemPrompt.workspace_id == workspace_id
