@@ -1,20 +1,38 @@
+from pathlib import PurePosixPath
+
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.db import SessionLocal
 from src.file_service import (
+    FileMembershipRequiredError,
     FileServiceError,
+    FileUserNotFoundError,
+    FileWorkspaceNotFoundError,
+    SharedFileNotFoundError,
     UploadCompensationError,
     create_shared_file_from_upload,
+    get_file_for_workspace,
     list_files_for_workspace,
 )
 from src.storage_service import (
     FileTooLargeError,
     InvalidFileContentError,
+    InvalidStoredFileError,
+    StorageReadError,
     StorageServiceError,
+    StoredFileNotFoundError,
     UnsupportedFileTypeError,
+    read_stored_file,
 )
 from src.workspace_service import WorkspaceServiceError, get_workspace_for_user
+
+
+MIME_TYPES = {
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+}
 
 
 def format_file_size(size_bytes: int) -> str:
@@ -23,6 +41,11 @@ def format_file_size(size_bytes: int) -> str:
     if size_bytes < 1024 * 1024:
         return f"{size_bytes / 1024:.1f} KB"
     return f"{size_bytes / (1024 * 1024):.1f} MB"
+
+
+def get_mime_type(filename: str) -> str:
+    extension = PurePosixPath(filename).suffix.lower()
+    return MIME_TYPES.get(extension, "application/octet-stream")
 
 
 st.title("Shared Files")
@@ -94,23 +117,99 @@ try:
                         f'File "{created_file.original_filename}" uploaded.'
                     )
 
-        # 上传处理完成后查询，确保页面展示当前 Workspace 的最新列表。
+        # 上传处理完成后查询，只把列表结果中的 file_id 用作下载标识。
         shared_files = list_files_for_workspace(
             session,
             current_workspace.id,
             current_user_id,
         )
+        file_rows = []
 
-        # Session 关闭前转换为页面展示所需的普通值。
-        file_rows = [
-            {
-                "Filename": shared_file.original_filename,
-                "Uploaded By": shared_file.uploader.display_name,
-                "Size": format_file_size(shared_file.size_bytes),
-                "Uploaded At": shared_file.created_at,
-            }
-            for shared_file in shared_files
-        ]
+        for listed_file in shared_files:
+            file_id = listed_file.id
+            try:
+                verified_file = get_file_for_workspace(
+                    session,
+                    file_id=file_id,
+                    workspace_id=current_workspace_id,
+                    requesting_user_id=current_user_id,
+                )
+            except (
+                FileWorkspaceNotFoundError,
+                FileUserNotFoundError,
+                FileMembershipRequiredError,
+            ):
+                st.session_state["current_workspace_id"] = None
+                st.error(
+                    "The selected Workspace is unavailable or access was denied."
+                )
+                st.stop()
+            except SharedFileNotFoundError:
+                file_rows.append(
+                    {
+                        "id": file_id,
+                        "original_filename": "Unavailable file",
+                        "uploader_name": "—",
+                        "size_bytes": 0,
+                        "created_at": None,
+                        "download_bytes": None,
+                        "mime_type": "application/octet-stream",
+                        "download_error": "This file is no longer available.",
+                    }
+                )
+                continue
+            except SQLAlchemyError:
+                session.rollback()
+                file_rows.append(
+                    {
+                        "id": file_id,
+                        "original_filename": "Unavailable file",
+                        "uploader_name": "—",
+                        "size_bytes": 0,
+                        "created_at": None,
+                        "download_bytes": None,
+                        "mime_type": "application/octet-stream",
+                        "download_error": "This file is currently unavailable.",
+                    }
+                )
+                continue
+
+            download_error = None
+            try:
+                download_bytes = read_stored_file(
+                    verified_file.relative_path
+                )
+            except StoredFileNotFoundError:
+                download_bytes = None
+                download_error = (
+                    "The stored file is currently unavailable."
+                )
+            except (InvalidStoredFileError, StorageReadError):
+                download_bytes = None
+                download_error = (
+                    "The stored file is currently unavailable."
+                )
+            except StorageServiceError:
+                download_bytes = None
+                download_error = (
+                    "The stored file is currently unavailable."
+                )
+
+            # Session 关闭前转换为普通值；路径和 ORM 对象不离开此处。
+            file_rows.append(
+                {
+                    "id": verified_file.id,
+                    "original_filename": verified_file.original_filename,
+                    "uploader_name": verified_file.uploader.display_name,
+                    "size_bytes": verified_file.size_bytes,
+                    "created_at": verified_file.created_at,
+                    "download_bytes": download_bytes,
+                    "mime_type": get_mime_type(
+                        verified_file.original_filename
+                    ),
+                    "download_error": download_error,
+                }
+            )
 except WorkspaceServiceError:
     st.session_state["current_workspace_id"] = None
     st.error("The selected Workspace is unavailable or access was denied.")
@@ -129,4 +228,27 @@ if not file_rows:
     st.info("No shared files have been uploaded to this Workspace.")
     st.stop()
 
-st.dataframe(file_rows, hide_index=True, width="stretch")
+header_columns = st.columns([3, 2, 1, 2, 1.5])
+for column, label in zip(
+    header_columns,
+    ["Filename", "Uploaded By", "Size", "Uploaded At", "Download"],
+):
+    column.markdown(f"**{label}**")
+
+for file_row in file_rows:
+    columns = st.columns([3, 2, 1, 2, 1.5])
+    columns[0].write(file_row["original_filename"])
+    columns[1].write(file_row["uploader_name"])
+    columns[2].write(format_file_size(file_row["size_bytes"]))
+    columns[3].write(file_row["created_at"] or "—")
+
+    if file_row["download_bytes"] is None:
+        columns[4].caption(file_row["download_error"])
+    else:
+        columns[4].download_button(
+            "Download",
+            data=file_row["download_bytes"],
+            file_name=file_row["original_filename"],
+            mime=file_row["mime_type"],
+            key=f'download_file_{file_row["id"]}',
+        )
