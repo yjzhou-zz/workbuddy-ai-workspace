@@ -59,8 +59,8 @@ requirements.txt
 
 - Save supported files beneath `storage/workspaces/<workspace_id>/files/`.
 - Sanitize names, prevent absolute paths and traversal, and keep every resolved path inside the selected Workspace.
-- Add TXT, Markdown, and PyMuPDF PDF text extraction only when this subphase is implemented.
-- **Acceptance:** Supported files are stored and parsed safely; unsupported formats return a clear error; cross-Workspace reads and unsafe paths fail.
+- Parse PDF text by page with PyMuPDF. TXT and Markdown retain shared-file upload, listing, download, and Owner deletion only; their content parsing is deferred until after the MVP.
+- **Acceptance:** Supported files are stored safely; PDF text is parsed through Workspace-authorized reads; TXT and Markdown remain file-management-only formats; unsupported formats return a clear error; cross-Workspace reads and unsafe paths fail.
 
 ### Phase 2C: File Upload and Shared List Page
 
@@ -85,7 +85,7 @@ requirements.txt
 
 ## Phase 4: AI Chat and File Retrieval
 
-- Assemble AI context from the selected Workspace's System Prompt and shared parsed files.
+- Assemble AI context from the selected Workspace's System Prompt and shared parsed PDF files. The first retrieval/RAG scope excludes TXT and Markdown until dedicated parsers are implemented after the MVP.
 - Call an OpenAI-compatible API using environment-based settings.
 - Show the response and a summary of retrieved context sources.
 - Keep retrieval lightweight; do not add RAG frameworks, embeddings, vector databases, or multi-agent workflows.
