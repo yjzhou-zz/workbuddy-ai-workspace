@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 
 from sqlalchemy import select
@@ -277,3 +278,94 @@ def create_shared_file_from_upload(
                 cleanup_error,
             ) from database_error
         raise
+
+
+@dataclass(frozen=True)
+class DeletedSharedFileResult:
+    file_id: int
+    original_filename: str
+    metadata_deleted: bool
+    stored_file_deleted: bool
+
+
+class FileOwnerPermissionRequiredError(FileServiceError):
+    """共享文件删除要求 Workspace Owner 权限。"""
+
+
+class FileCleanupError(FileServiceError):
+    """元数据已删除，但物理文件清理失败。"""
+
+    def __init__(self, file_id: int, original_filename: str) -> None:
+        super().__init__(
+            "文件元数据已删除，但物理文件可能需要维护清理。"
+        )
+        self.file_id = file_id
+        self.original_filename = original_filename
+
+
+def delete_shared_file(
+    session: Session,
+    workspace_id: int,
+    file_id: int,
+    requesting_user_id: int,
+    storage_root=None,
+) -> DeletedSharedFileResult:
+    if session.get(Workspace, workspace_id) is None:
+        raise FileWorkspaceNotFoundError("Workspace 不存在。")
+
+    if session.get(User, requesting_user_id) is None:
+        raise FileUserNotFoundError("请求用户不存在。")
+
+    membership_statement = select(WorkspaceMember).where(
+        WorkspaceMember.workspace_id == workspace_id,
+        WorkspaceMember.user_id == requesting_user_id,
+    )
+    membership = session.scalar(membership_statement)
+    if membership is None:
+        raise FileMembershipRequiredError(
+            "请求用户不是目标 Workspace 的成员。"
+        )
+    if membership.role != "owner":
+        raise FileOwnerPermissionRequiredError(
+            "只有 Workspace Owner 可以删除共享文件。"
+        )
+
+    file_statement = select(SharedFile).where(
+        SharedFile.id == file_id,
+        SharedFile.workspace_id == workspace_id,
+    )
+    shared_file = session.scalar(file_statement)
+    if shared_file is None:
+        raise SharedFileNotFoundError(
+            "共享文件不存在或不属于目标 Workspace。"
+        )
+
+    deleted_file_id = shared_file.id
+    original_filename = shared_file.original_filename
+    relative_path = shared_file.relative_path
+
+    try:
+        session.delete(shared_file)
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+
+    try:
+        delete_stored_file(
+            relative_path,
+            storage_root=storage_root,
+            missing_ok=True,
+        )
+    except Exception as error:
+        raise FileCleanupError(
+            deleted_file_id,
+            original_filename,
+        ) from error
+
+    return DeletedSharedFileResult(
+        file_id=deleted_file_id,
+        original_filename=original_filename,
+        metadata_deleted=True,
+        stored_file_deleted=True,
+    )

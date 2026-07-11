@@ -2,11 +2,14 @@ from pathlib import PurePosixPath
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.db import create_engine_for_url, initialize_database
 from src.file_service import (
+    FileCleanupError,
     FileMembershipRequiredError,
+    FileOwnerPermissionRequiredError,
     FileUploaderNotFoundError,
     FileUserNotFoundError,
     FileWorkspaceNotFoundError,
@@ -14,6 +17,7 @@ from src.file_service import (
     SharedFileNotFoundError,
     UploadCompensationError,
     create_file_record,
+    delete_shared_file,
     create_shared_file_from_upload,
     get_file_for_workspace,
     list_files_for_workspace,
@@ -951,3 +955,333 @@ def test_compensation_failure_preserves_both_errors(
     assert error_info.value.database_error is database_error
     assert error_info.value.cleanup_error is cleanup_error
     assert error_info.value.__cause__ is database_error
+
+
+@pytest.fixture
+def deletable_upload(
+    session,
+    workspace_members,
+    upload_storage_root,
+):
+    workspace, owner, member, non_member = workspace_members
+    shared_file = create_shared_file_from_upload(
+        session,
+        workspace.id,
+        owner.id,
+        "delete-me.txt",
+        b"delete content",
+        upload_storage_root,
+    )
+    absolute_path = resolve_storage_path(
+        shared_file.relative_path,
+        upload_storage_root,
+    )
+    return workspace, owner, member, non_member, shared_file, absolute_path
+
+
+def test_owner_can_delete_shared_file(
+    session, deletable_upload, upload_storage_root
+):
+    workspace, owner, _, _, shared_file, _ = deletable_upload
+
+    result = delete_shared_file(
+        session, workspace.id, shared_file.id, owner.id, upload_storage_root
+    )
+
+    assert result.file_id == shared_file.id
+
+
+def test_successful_delete_removes_metadata_and_physical_file(
+    session, deletable_upload, upload_storage_root
+):
+    workspace, owner, _, _, shared_file, absolute_path = deletable_upload
+    file_id = shared_file.id
+
+    result = delete_shared_file(
+        session, workspace.id, file_id, owner.id, upload_storage_root
+    )
+
+    assert session.get(SharedFile, file_id) is None
+    assert not absolute_path.exists()
+    assert result.metadata_deleted is True
+    assert result.stored_file_deleted is True
+
+
+def test_delete_result_contains_safe_file_information(
+    session, deletable_upload, upload_storage_root
+):
+    workspace, owner, _, _, shared_file, _ = deletable_upload
+    file_id = shared_file.id
+    original_filename = shared_file.original_filename
+
+    result = delete_shared_file(
+        session, workspace.id, file_id, owner.id, upload_storage_root
+    )
+
+    assert result.file_id == file_id
+    assert result.original_filename == original_filename
+    assert not hasattr(result, "relative_path")
+    assert not hasattr(result, "absolute_path")
+    assert not hasattr(result, "stored_filename")
+
+
+def test_successful_delete_keeps_parent_directory(
+    session, deletable_upload, upload_storage_root
+):
+    workspace, owner, _, _, shared_file, absolute_path = deletable_upload
+    parent_directory = absolute_path.parent
+
+    delete_shared_file(
+        session, workspace.id, shared_file.id, owner.id, upload_storage_root
+    )
+
+    assert parent_directory.is_dir()
+
+
+def test_member_cannot_delete_file_or_metadata(
+    session, deletable_upload, upload_storage_root
+):
+    workspace, _, member, _, shared_file, absolute_path = deletable_upload
+    file_id = shared_file.id
+
+    with pytest.raises(FileOwnerPermissionRequiredError):
+        delete_shared_file(
+            session, workspace.id, file_id, member.id, upload_storage_root
+        )
+
+    assert session.get(SharedFile, file_id) is not None
+    assert absolute_path.exists()
+
+
+def test_non_member_cannot_delete_shared_file(
+    session, deletable_upload, upload_storage_root
+):
+    workspace, _, _, non_member, shared_file, _ = deletable_upload
+
+    with pytest.raises(FileMembershipRequiredError):
+        delete_shared_file(
+            session,
+            workspace.id,
+            shared_file.id,
+            non_member.id,
+            upload_storage_root,
+        )
+
+
+def test_unknown_user_cannot_delete_shared_file(
+    session, deletable_upload, upload_storage_root
+):
+    workspace, _, _, _, shared_file, _ = deletable_upload
+
+    with pytest.raises(FileUserNotFoundError):
+        delete_shared_file(
+            session, workspace.id, shared_file.id, 999, upload_storage_root
+        )
+
+
+def test_unknown_workspace_cannot_delete_shared_file(
+    session, deletable_upload, upload_storage_root
+):
+    _, owner, _, _, shared_file, _ = deletable_upload
+
+    with pytest.raises(FileWorkspaceNotFoundError):
+        delete_shared_file(
+            session, 999, shared_file.id, owner.id, upload_storage_root
+        )
+
+
+def test_unknown_file_id_is_rejected_for_delete(
+    session, workspace_members, upload_storage_root
+):
+    workspace, owner, _, _ = workspace_members
+
+    with pytest.raises(SharedFileNotFoundError):
+        delete_shared_file(
+            session, workspace.id, 999, owner.id, upload_storage_root
+        )
+
+
+def test_other_workspace_owner_cannot_delete_file(
+    session, deletable_upload, upload_storage_root
+):
+    _, _, _, _, first_file, first_path = deletable_upload
+    second_owner = User(display_name="赵六")
+    second_workspace = Workspace(name="设计团队", creator=second_owner)
+    second_workspace.memberships.append(
+        WorkspaceMember(user=second_owner, role="owner")
+    )
+    session.add(second_workspace)
+    session.commit()
+
+    with pytest.raises(SharedFileNotFoundError):
+        delete_shared_file(
+            session,
+            second_workspace.id,
+            first_file.id,
+            second_owner.id,
+            upload_storage_root,
+        )
+
+    assert session.get(SharedFile, first_file.id) is not None
+    assert first_path.exists()
+
+
+def test_deleting_one_workspace_file_does_not_affect_another(
+    session, deletable_upload, upload_storage_root
+):
+    first_workspace, first_owner, _, _, first_file, _ = deletable_upload
+    second_owner = User(display_name="赵六")
+    second_workspace = Workspace(name="设计团队", creator=second_owner)
+    second_workspace.memberships.append(
+        WorkspaceMember(user=second_owner, role="owner")
+    )
+    session.add(second_workspace)
+    session.commit()
+    second_file = create_shared_file_from_upload(
+        session,
+        second_workspace.id,
+        second_owner.id,
+        "keep-me.txt",
+        b"keep content",
+        upload_storage_root,
+    )
+    second_path = resolve_storage_path(
+        second_file.relative_path, upload_storage_root
+    )
+
+    delete_shared_file(
+        session,
+        first_workspace.id,
+        first_file.id,
+        first_owner.id,
+        upload_storage_root,
+    )
+
+    assert session.get(SharedFile, second_file.id) is not None
+    assert second_path.read_bytes() == b"keep content"
+
+
+def test_missing_physical_file_still_deletes_metadata(
+    session, deletable_upload, upload_storage_root
+):
+    workspace, owner, _, _, shared_file, absolute_path = deletable_upload
+    file_id = shared_file.id
+    absolute_path.unlink()
+
+    result = delete_shared_file(
+        session, workspace.id, file_id, owner.id, upload_storage_root
+    )
+
+    assert session.get(SharedFile, file_id) is None
+    assert result.stored_file_deleted is True
+
+
+def test_database_failure_rolls_back_and_keeps_file(
+    session, deletable_upload, upload_storage_root, monkeypatch
+):
+    workspace, owner, _, _, shared_file, absolute_path = deletable_upload
+    file_id = shared_file.id
+    rollback_called = False
+    cleanup_called = False
+    original_rollback = session.rollback
+
+    def track_rollback():
+        nonlocal rollback_called
+        rollback_called = True
+        original_rollback()
+
+    def fail_commit():
+        raise SQLAlchemyError("simulated commit failure")
+
+    def unexpected_cleanup(*args, **kwargs):
+        nonlocal cleanup_called
+        del args, kwargs
+        cleanup_called = True
+
+    monkeypatch.setattr(session, "rollback", track_rollback)
+    monkeypatch.setattr(session, "commit", fail_commit)
+    monkeypatch.setattr(
+        "src.file_service.delete_stored_file", unexpected_cleanup
+    )
+
+    with pytest.raises(SQLAlchemyError):
+        delete_shared_file(
+            session, workspace.id, file_id, owner.id, upload_storage_root
+        )
+
+    assert rollback_called is True
+    assert cleanup_called is False
+    assert session.get(SharedFile, file_id) is not None
+    assert absolute_path.exists()
+
+
+def test_cleanup_failure_removes_metadata_and_raises_safe_error(
+    session, deletable_upload, upload_storage_root, monkeypatch
+):
+    workspace, owner, _, _, shared_file, absolute_path = deletable_upload
+    file_id = shared_file.id
+    original_filename = shared_file.original_filename
+
+    def fail_cleanup(*args, **kwargs):
+        del args, kwargs
+        raise StorageDeleteError("simulated cleanup failure")
+
+    monkeypatch.setattr("src.file_service.delete_stored_file", fail_cleanup)
+
+    with pytest.raises(FileCleanupError) as error_info:
+        delete_shared_file(
+            session, workspace.id, file_id, owner.id, upload_storage_root
+        )
+
+    error = error_info.value
+    assert session.get(SharedFile, file_id) is None
+    assert absolute_path.exists()
+    assert error.file_id == file_id
+    assert error.original_filename == original_filename
+    assert not hasattr(error, "relative_path")
+    assert not hasattr(error, "absolute_path")
+    assert str(absolute_path) not in str(error)
+    assert isinstance(error.__cause__, StorageDeleteError)
+
+
+def test_cleanup_failure_does_not_affect_other_file(
+    session, workspace_members, upload_storage_root, monkeypatch
+):
+    workspace, owner, _, _ = workspace_members
+    first_file = create_shared_file_from_upload(
+        session,
+        workspace.id,
+        owner.id,
+        "first.txt",
+        b"first",
+        upload_storage_root,
+    )
+    second_file = create_shared_file_from_upload(
+        session,
+        workspace.id,
+        owner.id,
+        "second.txt",
+        b"second",
+        upload_storage_root,
+    )
+    second_path = resolve_storage_path(
+        second_file.relative_path, upload_storage_root
+    )
+
+    def fail_cleanup(*args, **kwargs):
+        del args, kwargs
+        raise StorageDeleteError("simulated cleanup failure")
+
+    monkeypatch.setattr("src.file_service.delete_stored_file", fail_cleanup)
+
+    with pytest.raises(FileCleanupError):
+        delete_shared_file(
+            session,
+            workspace.id,
+            first_file.id,
+            owner.id,
+            upload_storage_root,
+        )
+
+    assert session.get(SharedFile, second_file.id) is not None
+    assert second_path.read_bytes() == b"second"
