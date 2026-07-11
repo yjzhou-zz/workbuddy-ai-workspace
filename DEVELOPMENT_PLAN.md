@@ -1,17 +1,23 @@
-﻿# Team AI Workspace MVP Development Plan
+# Team AI Workspace MVP Development Plan
 
-## Baseline and Recommended Structure
+## Baseline and Technical Constraints
 
-The repository currently contains `app.py`, `config/`, `storage/`, `artifacts/`, and guidance only; it has no dependency manifest, models, or tests. The `team_workspace` environment uses Python 3.10.20 with Streamlit 1.59.1, SQLAlchemy 2.0.51, PyMuPDF 1.28.0, and OpenAI 2.45.0. Pytest is absent. The shell currently uses `base`, so activate `team_workspace` before development. Install nothing in this planning round.
+The project delivers a lightweight Team AI Workspace MVP with Python 3.10, Streamlit, SQLite, SQLAlchemy, PyMuPDF, an OpenAI-compatible API, and local storage. Keep `app.py` as the Streamlit entry point, views in `pages/`, small service and persistence modules in `src/`, and tests in `tests/`.
+
+Do not introduce React, FastAPI, PostgreSQL, Redis, Celery, Docker, LangGraph, vector databases, multi-agent workflows, real registration, or complex permissions during the MVP. Do not create `repositories.py`; continue using small, direct service-layer modules.
+
+Store SQLite at `storage/team_workspace.db` and files beneath `storage/workspaces/<workspace_id>/`. Every database query, write, and file path must explicitly scope by `workspace_id`. Read API keys only from environment variables such as `OPENAI_API_KEY`; never persist them in source, SQLite, logs, or configuration.
 
 ```text
 app.py
-pages/                       # Streamlit views
+pages/
+  01_workspaces.py           # Workspace and member management
+  02_files.py                # Shared file upload and list UI (Phase 2C)
 src/
   db.py                      # connection and initialization
   models.py                  # SQLAlchemy models
-  repositories.py            # workspace-scoped data access
-  file_service.py            # storage and TXT/MD/PDF parsing
+  workspace_service.py       # Workspace and membership operations
+  file_service.py            # Shared-file metadata and storage operations
   ai_service.py              # context assembly and API calls
 storage/
   team_workspace.db
@@ -22,48 +28,96 @@ artifacts/                   # acceptance evidence
 requirements.txt
 ```
 
-## Phase 1: Runtime Baseline and Workspaces
+## Phase 1: Workspace and Member Management
 
-- **Input:** Current page, target environment, workspace name.
-- **Output:** Create, list, and select workspaces; initialize SQLite.
-- **Files:** `app.py`, `src/db.py`, `src/models.py`, `src/repositories.py`, `pages/01_workspaces.py`, `requirements.txt`.
-- **Acceptance:** Data survives restart; selection is visible; queries use `workspace_id`; app starts successfully.
+**Status: Complete.**
 
-## Phase 2: Team Members and Activity Log
+- Create and select a Workspace.
+- Switch between preset demo users.
+- Isolate Workspace data by membership and `workspace_id`.
+- Display the Workspace member list.
+- Allow an Owner to add a Member.
+- **Primary page:** `pages/01_workspaces.py`.
+- **Acceptance:** Data survives restart; the current user and Workspace selections are visible; non-members cannot access a Workspace; only Owners can add Members; member lists remain isolated between Workspaces.
 
-- **Input:** Selected workspace, preset members, member-switch actions.
-- **Output:** Workspace-specific member selection and activity entries.
-- **Files:** `src/models.py`, `src/repositories.py`, `pages/02_team.py`, `pages/06_activity.py`.
-- **Acceptance:** Two workspaces cannot see each other's members or logs; entries persist and include time, member, action, and `workspace_id`.
+## Phase 2: Shared Files
 
-## Phase 3: Shared Files
+### Phase 2A: SharedFile Metadata Model and Service
 
-- **Input:** Selected workspace and TXT, Markdown, or PDF uploads.
-- **Output:** Stored file, metadata, preview text, and PyMuPDF PDF extraction.
-- **Files:** `src/file_service.py`, `src/models.py`, `src/repositories.py`, `pages/03_files.py`, `storage/workspaces/`.
-- **Acceptance:** Members share files; paths stay inside the workspace; unsupported formats show an error; cross-workspace reads fail.
+- Add a `SharedFile` SQLAlchemy metadata model scoped by `workspace_id`.
+- Add small service-layer functions for metadata creation, listing, lookup, and validation with explicit Workspace membership checks.
+- Add tests for metadata persistence, Workspace isolation, membership access, and required validation.
+- **Files:** `src/models.py`, `src/file_service.py`, and file-service tests.
+- **Not included in Phase 2A:**
+  - Real file saving.
+  - TXT, Markdown, or PDF parsing.
+  - A Streamlit upload page.
+  - RAG, embeddings, or a vector database.
+- **Acceptance:** Metadata persists; every operation is explicitly scoped by `workspace_id`; members can access only their Workspace metadata; cross-Workspace access fails; existing Phase 1 behavior remains intact.
 
-## Phase 4: Shared Prompt and Skills
+### Phase 2B: Secure Physical File Storage
 
-- **Input:** Workspace, system prompt, skill names and descriptions.
-- **Output:** Persisted prompt and add/enable/disable skill controls.
-- **Files:** `src/models.py`, `src/repositories.py`, `pages/04_settings.py`.
-- **Acceptance:** Members share configuration; workspaces remain isolated; values survive refresh and restart.
+- Save supported files beneath `storage/workspaces/<workspace_id>/files/`.
+- Sanitize names, prevent absolute paths and traversal, and keep every resolved path inside the selected Workspace.
+- Add TXT, Markdown, and PyMuPDF PDF text extraction only when this subphase is implemented.
+- **Acceptance:** Supported files are stored and parsed safely; unsupported formats return a clear error; cross-Workspace reads and unsafe paths fail.
 
-## Phase 5: Workspace AI Q&A
+### Phase 2C: File Upload and Shared List Page
 
-- **Input:** Question, member, prompt, enabled skills, parsed files, environment-based API settings.
-- **Output:** API response, context-source summary, and request/result record.
-- **Files:** `src/ai_service.py`, `src/repositories.py`, `pages/05_chat.py`, `app.py`.
-- **Acceptance:** Missing API key gives a clear error and keys never persist; only current-workspace data is used; prompt, skills, and files appear in assembled context.
+- Create `pages/02_files.py`.
+- Upload supported files for the selected Workspace.
+- Display Workspace-shared metadata, upload details, and preview text.
+- Require a valid current user and Workspace membership before all operations.
+- **Acceptance:** Members of the same Workspace see the same file list; different Workspaces cannot see one another's files; upload errors are clear.
 
-## Phase 6: Saved Outputs and Demo Closure
+### Phase 2D: File Download and Deletion
 
-- **Input:** AI response, save action, and phases 1-5 data.
-- **Output:** Database and local output records, complete activity history, demo instructions.
-- **Files:** `src/file_service.py`, `src/repositories.py`, `pages/05_chat.py`, `pages/06_activity.py`, `tests/`, `README.md`.
-- **Acceptance:** Create, upload, configure, ask, and save works end to end; results survive restart; two workspaces remain isolated; startup checks and existing tests pass.
+- Download a shared file only through a Workspace-scoped lookup.
+- Delete both metadata and physical files with safe, consistent error handling.
+- Define member permissions directly and keep them lightweight.
+- **Acceptance:** Download and deletion stay inside the current Workspace; missing files and partial failures are reported clearly; other Workspace files cannot be read or deleted.
 
-## One-Week Schedule and Gates
+## Phase 3: Shared System Prompt
 
-Target phase 1 on day 1, phases 2-3 on day 2, phase 4 on day 3, phase 5 on days 4-5, phase 6 on day 6, and fixes/demo rehearsal on day 7. Deliver one testable increment at a time. Before each phase, confirm the environment; afterward, run Streamlit and record acceptance results. Explain failures first, then apply the smallest fix. Dependency installation, file deletion, and stack expansion require prior confirmation.
+- Persist one shared System Prompt per Workspace.
+- Provide Workspace-scoped view and update controls.
+- **Acceptance:** Members share the same prompt; values survive refresh and restart; Workspaces remain isolated.
+
+## Phase 4: AI Chat and File Retrieval
+
+- Assemble AI context from the selected Workspace's System Prompt and shared parsed files.
+- Call an OpenAI-compatible API using environment-based settings.
+- Show the response and a summary of retrieved context sources.
+- Keep retrieval lightweight; do not add RAG frameworks, embeddings, vector databases, or multi-agent workflows.
+- **Acceptance:** A missing API key gives a clear error and is never persisted; only current-Workspace data is used; relevant shared files appear in the assembled context.
+
+## Phase 5: Shared Skills
+
+- Persist Workspace-scoped skill names, descriptions, and enabled state.
+- Add, enable, and disable shared Skills through lightweight controls.
+- Include enabled Skills in AI context assembly.
+- **Acceptance:** Members share configuration; Workspaces remain isolated; enabled state survives refresh and restart.
+
+## Phase 6: Activity Log and Generated Results
+
+- Record important Workspace actions with time, member, action, and `workspace_id`.
+- Save selected AI responses as generated results in the database and beneath the Workspace's local output directory.
+- Provide Workspace-scoped activity and result views.
+- **Acceptance:** The create, upload, configure, ask, and save flow works end to end; results survive restart; activity and results remain isolated between Workspaces.
+
+## Testing Discipline and Phase Gates
+
+- Use Python 3.10 and the existing `team_workspace` environment.
+- Obtain approval before adding dependencies and update `requirements.txt` afterward.
+- Follow PEP 8, four-space indentation, UTF-8, and the existing naming rules.
+- Keep UI, database access, file parsing, and API calls separated while preferring small direct services over premature abstraction.
+- Name tests `tests/test_<module>.py` and functions `test_<behavior>()`.
+- Prioritize Workspace isolation, safe paths, parsing, and AI context assembly.
+- Implement one small feature at a time. When an error occurs, explain the cause before applying the smallest fix.
+- Never delete or overwrite existing files without confirmation.
+- At each phase or subphase boundary, activate the target environment, confirm `python --version` reports Python 3.10, run the relevant tests, start the Streamlit app, and perform that phase's acceptance checks.
+- Record UI acceptance evidence when required, and call out database or configuration changes in reviews.
+
+## Recommended Delivery Order
+
+Complete Phase 2 in the order 2A, 2B, 2C, and 2D. Continue with the shared System Prompt, AI Chat and file retrieval, shared Skills, and finally the Activity Log and generated results. Do not start a later phase until the current phase's tests and acceptance gate pass.
