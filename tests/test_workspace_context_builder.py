@@ -1,19 +1,28 @@
 from pathlib import Path
 
+import fitz
 import pytest
 from sqlalchemy.orm import Session
 
 from src.db import create_engine_for_url, initialize_database
+from src.document_parser import UnsupportedDocumentTypeError
+from src.file_service import (
+    SharedFileNotFoundError,
+    create_file_record,
+    create_shared_file_from_upload,
+)
 from src.skill_loader import SkillDefinition
 from src.skill_registry import SkillRegistry
 from src.system_prompt_service import set_workspace_system_prompt
 from src.models import User, Workspace, WorkspaceMember
 from src.workspace_service import WorkspaceAccessError
 from src.workspace_context_builder import (
+    ContextFileDecodeError,
     InvalidContextInputError,
     WorkspaceContextBuilder,
     WorkspaceContextBuilderError,
 )
+from src.storage_service import StoredFileNotFoundError, resolve_storage_path
 
 
 @pytest.fixture
@@ -69,6 +78,33 @@ def build(builder, session=None, **changes):
     }
     arguments.update(changes)
     return builder.build_messages(**arguments)
+
+
+def make_pdf_bytes(page_texts):
+    with fitz.open() as document:
+        for text in page_texts:
+            page = document.new_page()
+            if text:
+                page.insert_text((72, 72), text)
+        return document.tobytes()
+
+
+def upload_context_file(
+    session,
+    workspace,
+    uploader,
+    storage_root,
+    filename,
+    content,
+):
+    return create_shared_file_from_upload(
+        session,
+        workspace.id,
+        uploader.id,
+        filename,
+        content,
+        storage_root,
+    )
 
 
 def test_valid_construction_preserves_dependencies(registry):
@@ -248,20 +284,177 @@ def test_user_request_is_normalized_in_user_message(
     assert messages[1] == {"role": "user", "content": "Prepare a summary."}
 
 
-def test_non_empty_file_ids_reach_not_implemented(
-    builder,
+def test_pdf_content_and_filename_are_added(
+    registry,
     session,
     workspace_context,
+    tmp_path,
 ):
     workspace, owner, _, _ = workspace_context
+    builder = WorkspaceContextBuilder(registry, tmp_path)
+    shared_file = upload_context_file(
+        session,
+        workspace,
+        owner,
+        tmp_path,
+        "requirements.pdf",
+        make_pdf_bytes(["Second page", "", "Final page"]),
+    )
 
-    with pytest.raises(NotImplementedError, match="not implemented"):
+    messages = build(
+        builder,
+        session,
+        workspace_id=workspace.id,
+        actor_user_id=owner.id,
+        selected_file_ids=[shared_file.id],
+    )
+
+    user_content = messages[1]["content"]
+    assert "[File: requirements.pdf]" in user_content
+    assert user_content.index("Second page") < user_content.index("Final page")
+    assert shared_file.relative_path not in user_content
+    assert shared_file.stored_filename not in user_content
+
+
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [
+        ("notes.txt", "Plain UTF-8 text."),
+        ("guide.md", "# Markdown Guide"),
+    ],
+)
+def test_text_and_markdown_content_are_added(
+    registry,
+    session,
+    workspace_context,
+    tmp_path,
+    filename,
+    content,
+):
+    workspace, owner, _, _ = workspace_context
+    builder = WorkspaceContextBuilder(registry, tmp_path)
+    shared_file = upload_context_file(
+        session, workspace, owner, tmp_path, filename, content.encode("utf-8")
+    )
+
+    messages = build(
+        builder,
+        session,
+        workspace_id=workspace.id,
+        actor_user_id=owner.id,
+        selected_file_ids=[shared_file.id],
+    )
+
+    assert f"[File: {filename}]" in messages[1]["content"]
+    assert content in messages[1]["content"]
+
+
+def test_multiple_files_keep_selected_order(
+    registry, session, workspace_context, tmp_path
+):
+    workspace, owner, _, _ = workspace_context
+    builder = WorkspaceContextBuilder(registry, tmp_path)
+    first = upload_context_file(
+        session, workspace, owner, tmp_path, "first.txt", b"First"
+    )
+    second = upload_context_file(
+        session, workspace, owner, tmp_path, "second.md", b"Second"
+    )
+
+    messages = build(
+        builder,
+        session,
+        workspace_id=workspace.id,
+        actor_user_id=owner.id,
+        selected_file_ids=[second.id, first.id],
+    )
+
+    content = messages[1]["content"]
+    assert content.index("[File: second.md]") < content.index("[File: first.txt]")
+    assert content.startswith("Reference Files")
+    assert "Current Task\n\nSummarize these files." in content
+
+
+def test_file_from_other_workspace_is_rejected(
+    registry, session, workspace_context, tmp_path
+):
+    workspace, owner, _, _ = workspace_context
+    other_workspace = Workspace(name="Other", creator=owner)
+    other_workspace.memberships.append(WorkspaceMember(user=owner, role="owner"))
+    session.add(other_workspace)
+    session.commit()
+    shared_file = upload_context_file(
+        session, other_workspace, owner, tmp_path, "private.txt", b"Private"
+    )
+
+    with pytest.raises(SharedFileNotFoundError):
         build(
-            builder,
+            WorkspaceContextBuilder(registry, tmp_path),
             session,
             workspace_id=workspace.id,
             actor_user_id=owner.id,
-            selected_file_ids=[3, 1, 2],
+            selected_file_ids=[shared_file.id],
+        )
+
+
+def test_unsupported_file_type_is_rejected(
+    registry, session, workspace_context, tmp_path
+):
+    workspace, owner, _, _ = workspace_context
+    shared_file = create_file_record(
+        session,
+        workspace.id,
+        owner.id,
+        "data.csv",
+        "data.csv",
+        f"workspaces/{workspace.id}/files/data.csv",
+        4,
+    )
+
+    with pytest.raises(UnsupportedDocumentTypeError):
+        build(
+            WorkspaceContextBuilder(registry, tmp_path),
+            session,
+            workspace_id=workspace.id,
+            actor_user_id=owner.id,
+            selected_file_ids=[shared_file.id],
+        )
+
+
+def test_non_utf8_text_is_rejected(
+    registry, session, workspace_context, tmp_path
+):
+    workspace, owner, _, _ = workspace_context
+    shared_file = upload_context_file(
+        session, workspace, owner, tmp_path, "binary.txt", b"\xff\xfe"
+    )
+
+    with pytest.raises(ContextFileDecodeError, match="binary.txt"):
+        build(
+            WorkspaceContextBuilder(registry, tmp_path),
+            session,
+            workspace_id=workspace.id,
+            actor_user_id=owner.id,
+            selected_file_ids=[shared_file.id],
+        )
+
+
+def test_missing_stored_file_error_propagates(
+    registry, session, workspace_context, tmp_path
+):
+    workspace, owner, _, _ = workspace_context
+    shared_file = upload_context_file(
+        session, workspace, owner, tmp_path, "missing.txt", b"content"
+    )
+    resolve_storage_path(shared_file.relative_path, tmp_path).unlink()
+
+    with pytest.raises(StoredFileNotFoundError):
+        build(
+            WorkspaceContextBuilder(registry, tmp_path),
+            session,
+            workspace_id=workspace.id,
+            actor_user_id=owner.id,
+            selected_file_ids=[shared_file.id],
         )
 
 
