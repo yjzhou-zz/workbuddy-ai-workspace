@@ -2,9 +2,49 @@ import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.db import SessionLocal
+from src.document_parser import DocumentParseError
 from src.file_service import FileServiceError, list_files_for_workspace
-from src.skill_registry import SkillRegistryError, load_default_skill_registry
+from src.llm_config import LLMConfigError, load_llm_config
+from src.llm_service import LLMRequestError, LLMResponseError, LLMService
+from src.skill_loader import SkillLoadError
+from src.skill_registry import (
+    SkillNotFoundError,
+    SkillRegistryError,
+    load_default_skill_registry,
+)
+from src.storage_service import StorageServiceError
+from src.workspace_context_builder import (
+    WorkspaceContextBuilder,
+    WorkspaceContextBuilderError,
+)
 from src.workspace_service import WorkspaceServiceError, get_workspace_for_user
+
+
+def generate_ai_response(
+    session,
+    workspace_id,
+    actor_user_id,
+    skill_name,
+    selected_file_ids,
+    user_request,
+    registry_loader=load_default_skill_registry,
+    builder_class=WorkspaceContextBuilder,
+    config_loader=load_llm_config,
+    llm_service_class=LLMService,
+):
+    """Build Workspace messages and generate one response."""
+    registry = registry_loader()
+    builder = builder_class(registry)
+    messages = builder.build_messages(
+        session=session,
+        workspace_id=workspace_id,
+        actor_user_id=actor_user_id,
+        skill_name=skill_name,
+        selected_file_ids=selected_file_ids,
+        user_request=user_request,
+    )
+    llm_service = llm_service_class(config_loader())
+    return llm_service.generate_text(messages)
 
 
 st.title("AI Workspace")
@@ -75,6 +115,35 @@ if generate_submitted:
     if not user_request.strip():
         st.warning("Current Task cannot be blank.")
     else:
-        # 下一阶段再将局部选择值接入 AI 生成流程。
-        del selected_skill_name, selected_file_ids
-        st.info("AI generation will be connected in the next step.")
+        try:
+            with st.spinner("Generating AI response..."):
+                with SessionLocal() as session:
+                    generated_text = generate_ai_response(
+                        session=session,
+                        workspace_id=current_workspace_id,
+                        actor_user_id=current_user_id,
+                        skill_name=selected_skill_name,
+                        selected_file_ids=selected_file_ids,
+                        user_request=user_request,
+                    )
+        except (WorkspaceServiceError, FileServiceError):
+            st.session_state["current_workspace_id"] = None
+            st.error(
+                "Workspace access was denied or a selected file is unavailable."
+            )
+        except (SkillRegistryError, SkillLoadError, SkillNotFoundError):
+            st.error("The selected Skill is unavailable.")
+        except WorkspaceContextBuilderError:
+            st.error("The AI context could not be prepared.")
+        except (DocumentParseError, StorageServiceError):
+            st.error("A selected file could not be read.")
+        except LLMConfigError:
+            st.error("AI configuration is unavailable.")
+        except LLMRequestError:
+            st.error("The AI service could not complete the request.")
+        except LLMResponseError:
+            st.error("The AI service returned an unusable response.")
+        except SQLAlchemyError:
+            st.error("The AI request could not be prepared.")
+        else:
+            st.write(generated_text)
