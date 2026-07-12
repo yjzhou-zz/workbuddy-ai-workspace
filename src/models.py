@@ -51,6 +51,10 @@ class User(Base):
         back_populates="created_by",
         foreign_keys="ChatMessage.created_by_user_id",
     )
+    created_artifacts: Mapped[list["Artifact"]] = relationship(
+        back_populates="creator",
+        foreign_keys="Artifact.created_by_user_id",
+    )
 
 
 class Workspace(Base):
@@ -83,6 +87,11 @@ class Workspace(Base):
         uselist=False,
     )
     conversations: Mapped[list["Conversation"]] = relationship(
+        back_populates="workspace",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    artifacts: Mapped[list["Artifact"]] = relationship(
         back_populates="workspace",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -212,6 +221,11 @@ class Conversation(Base):
         passive_deletes=True,
         order_by="ChatMessage.created_at, ChatMessage.id",
     )
+    source_artifacts: Mapped[list["Artifact"]] = relationship(
+        back_populates="source_conversation",
+        foreign_keys="Artifact.source_conversation_id",
+        passive_deletes=True,
+    )
 
 
 class ChatMessage(Base):
@@ -256,4 +270,71 @@ class ChatMessage(Base):
     created_by: Mapped[User | None] = relationship(
         back_populates="created_chat_messages",
         foreign_keys=[created_by_user_id],
+    )
+    source_artifacts: Mapped[list["Artifact"]] = relationship(
+        back_populates="source_message",
+        foreign_keys="Artifact.source_message_id",
+        passive_deletes=True,
+    )
+
+
+class Artifact(Base):
+    __tablename__ = "artifacts"
+    __table_args__ = (
+        CheckConstraint(
+            "artifact_type IN ('markdown', 'summary', 'report', 'code')",
+            name="ck_artifacts_type",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id"),
+        nullable=False,
+    )
+    source_conversation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    source_message_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chat_messages.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    artifact_type: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="markdown",
+    )
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    workspace: Mapped[Workspace] = relationship(back_populates="artifacts")
+    creator: Mapped[User] = relationship(
+        back_populates="created_artifacts",
+        foreign_keys=[created_by_user_id],
+    )
+    source_conversation: Mapped[Conversation | None] = relationship(
+        back_populates="source_artifacts",
+        foreign_keys=[source_conversation_id],
+        passive_deletes=True,
+    )
+    source_message: Mapped[ChatMessage | None] = relationship(
+        back_populates="source_artifacts",
+        foreign_keys=[source_message_id],
+        passive_deletes=True,
     )
