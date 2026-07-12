@@ -645,8 +645,7 @@ def test_only_success_assistant_messages_offer_artifact_save():
     render_start = source.index("for message_row in message_rows:")
     render_block = source[render_start:]
 
-    assert 'message_row["role"] == "assistant"' in render_block
-    assert 'message_row["status"] == "success"' in render_block
+    assert "message_id in artifact_source_ids" in render_block
     assert '"Save as Artifact"' in render_block
     assert 'message_row["status"] in {"blocked", "failed"}' in render_block
 
@@ -666,6 +665,46 @@ def test_message_rows_keep_only_safe_scalars_including_integer_id():
         "content": "Saved answer",
         "status": "success",
     }]
+
+
+def test_real_chat_message_row_uses_database_id_in_artifact_flow():
+    from src.models import ChatMessage
+
+    converter = load_page_function("message_rows_from_records")
+    collector = load_page_function("collect_artifact_source_message_ids")
+    message = ChatMessage(
+        conversation_id=2,
+        role="assistant",
+        content="Persisted answer",
+        status="success",
+    )
+    message.id = 417
+
+    rows = converter([message])
+
+    assert rows[0]["id"] == message.id == 417
+    assert isinstance(rows[0]["id"], int)
+    assert collector(rows) == {417}
+    assert not any(value is message for value in rows[0].values())
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ({"id": 1, "role": "assistant", "status": "success"}, {1}),
+        ({"id": 2, "role": "user", "status": "success"}, set()),
+        ({"id": 3, "role": "assistant", "status": "blocked"}, set()),
+        ({"id": 4, "role": "assistant", "status": "failed"}, set()),
+        ({"role": "assistant", "status": "success"}, set()),
+        ({"id": None, "role": "assistant", "status": "success"}, set()),
+        ({"id": "5", "role": "assistant", "status": "success"}, set()),
+        ({"id": True, "role": "assistant", "status": "success"}, set()),
+    ],
+)
+def test_artifact_source_id_collection_is_defensive(row, expected):
+    collector = load_page_function("collect_artifact_source_message_ids")
+
+    assert collector([row]) == expected
 
 
 def test_pending_artifact_state_stores_only_integer_message_id():
@@ -733,8 +772,8 @@ def test_cancel_and_success_clear_pending_artifact_id():
 def test_pending_source_is_validated_against_current_success_messages():
     source = load_page_source()
 
-    assert "artifact_source_ids = {" in source
-    assert 'message_row["id"]' in source
+    assert "artifact_source_ids = collect_artifact_source_message_ids(" in source
+    assert 'message_row.get("id")' in source
     assert "pending_artifact_message_id not in artifact_source_ids" in source
     assert "st.session_state.pop(ARTIFACT_SOURCE_STATE_KEY, None)" in source
 

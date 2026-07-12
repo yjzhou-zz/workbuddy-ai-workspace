@@ -101,13 +101,28 @@ def message_rows_from_records(messages):
     """Detach display-only message values from ORM records."""
     return [
         {
-            "id": message.id,
+            "id": int(message.id),
             "role": message.role,
             "content": message.content,
             "status": message.status,
         }
         for message in messages
     ]
+
+
+def collect_artifact_source_message_ids(message_rows):
+    """Return valid database IDs for successful assistant messages only."""
+    source_ids = set()
+    for message_row in message_rows:
+        message_id = message_row.get("id")
+        if (
+            isinstance(message_id, int)
+            and not isinstance(message_id, bool)
+            and message_row.get("role") == "assistant"
+            and message_row.get("status") == "success"
+        ):
+            source_ids.add(message_id)
+    return source_ids
 
 
 def generate_ai_response(
@@ -542,14 +557,9 @@ if generate_submitted:
                     st.session_state[CONVERSATION_STATE_KEY] = (
                         current_conversation_id
                     )
-                    message_rows = [
-                        {
-                            "role": message.role,
-                            "content": message.content,
-                            "status": message.status,
-                        }
-                        for message in turn_result["messages"]
-                    ]
+                    message_rows = message_rows_from_records(
+                        turn_result["messages"]
+                    )
                     context_result = turn_result["context_result"]
                     if turn_result["status"] == "blocked":
                         budget_error = turn_result["error"]
@@ -601,12 +611,7 @@ if generate_submitted:
 pending_artifact_message_id = st.session_state.get(
     ARTIFACT_SOURCE_STATE_KEY
 )
-artifact_source_ids = {
-    message_row["id"]
-    for message_row in message_rows
-    if message_row["role"] == "assistant"
-    and message_row["status"] == "success"
-}
+artifact_source_ids = collect_artifact_source_message_ids(message_rows)
 if (
     isinstance(pending_artifact_message_id, bool)
     or not isinstance(pending_artifact_message_id, int)
@@ -620,11 +625,8 @@ for message_row in message_rows:
         if message_row["status"] in {"blocked", "failed"}:
             st.caption(f'Status: {message_row["status"]}')
         st.write(message_row["content"])
-        if (
-            message_row["role"] == "assistant"
-            and message_row["status"] == "success"
-        ):
-            message_id = message_row["id"]
+        message_id = message_row.get("id")
+        if message_id in artifact_source_ids:
             st.button(
                 "Save as Artifact",
                 key=f"open_artifact_form_{message_id}",
