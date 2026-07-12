@@ -30,10 +30,10 @@ def _validate_integer(value: int, field_name: str, minimum: int) -> None:
 class ContextBudgetLimits:
     """Immutable limits for context input components and reserved output."""
 
-    max_context_tokens: int = 16000
+    max_context_tokens: int = 18000
     reserved_output_tokens: int = 2048
     max_workspace_prompt_tokens: int = 2000
-    max_skill_tokens: int = 2500
+    max_skill_tokens: int = 3000
     max_file_tokens: int = 9000
     max_user_request_tokens: int = 1500
 

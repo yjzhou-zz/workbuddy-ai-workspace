@@ -43,13 +43,13 @@ def evaluate(counter, limits=None, **changes):
 def test_default_limits_and_max_input_tokens():
     limits = ContextBudgetLimits()
 
-    assert limits.max_context_tokens == 16000
+    assert limits.max_context_tokens == 18000
     assert limits.reserved_output_tokens == 2048
+    assert limits.max_input_tokens == 15952
     assert limits.max_workspace_prompt_tokens == 2000
-    assert limits.max_skill_tokens == 2500
+    assert limits.max_skill_tokens == 3000
     assert limits.max_file_tokens == 9000
     assert limits.max_user_request_tokens == 1500
-    assert limits.max_input_tokens == 13952
 
 
 @pytest.mark.parametrize(
