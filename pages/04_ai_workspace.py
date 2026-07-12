@@ -1,6 +1,15 @@
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.chat_service import (
+    ChatServiceError,
+    ConversationNotFoundError,
+    append_assistant_message,
+    append_user_message,
+    create_conversation,
+    get_workspace_conversation,
+    list_conversation_messages,
+)
 from src.db import SessionLocal
 from src.context_budget import ContextBudgetError
 from src.document_parser import DocumentParseError
@@ -21,6 +30,14 @@ from src.workspace_context_builder import (
     WorkspaceContextBuilderError,
 )
 from src.workspace_service import WorkspaceServiceError, get_workspace_for_user
+
+
+CONVERSATION_STATE_KEY = "ai_workspace_conversation_id"
+BLOCKED_MESSAGE = (
+    "The selected context exceeds the configured token budget. "
+    "Reduce the number of selected files or shorten the request, then try again."
+)
+FAILED_MESSAGE = "The AI request could not be completed. Please try again."
 
 
 def generate_ai_response(
@@ -49,6 +66,135 @@ def generate_ai_response(
     llm_service = llm_service_class(config_loader())
     answer = llm_service.generate_text(result.messages)
     return answer, result
+
+
+def build_safe_chat_metadata(context_result, model=None, context_status="success"):
+    """Build JSON-safe diagnostics without prompt or message content."""
+    report = context_result.budget_report
+    compiled = context_result.compiled_skill
+    metadata = {
+        "input_tokens": report.total_input_tokens,
+        "max_input_tokens": report.max_input_tokens,
+        "remaining_input_tokens": report.remaining_input_tokens,
+        "reserved_output_tokens": report.reserved_output_tokens,
+        "context_status": context_status,
+        "workspace_prompt_tokens": report.workspace_prompt_tokens,
+        "skill_tokens": report.skill_tokens,
+        "files_tokens": report.file_tokens,
+        "user_request_tokens": report.user_request_tokens,
+        "skill_original_tokens": compiled.original_tokens,
+        "skill_compiled_tokens": compiled.compiled_tokens,
+        "skill_saved_tokens": compiled.saved_tokens,
+    }
+    if isinstance(model, str) and model:
+        metadata["model"] = model
+    return metadata
+
+
+def build_blocked_metadata(report):
+    """Build a safe budget-only summary when context construction is blocked."""
+    return {
+        "input_tokens": report.total_input_tokens,
+        "max_input_tokens": report.max_input_tokens,
+        "remaining_input_tokens": report.remaining_input_tokens,
+        "reserved_output_tokens": report.reserved_output_tokens,
+        "context_status": "blocked",
+        "workspace_prompt_tokens": report.workspace_prompt_tokens,
+        "skill_tokens": report.skill_tokens,
+        "files_tokens": report.file_tokens,
+        "user_request_tokens": report.user_request_tokens,
+    }
+
+
+def submit_chat_turn(
+    session,
+    workspace_id,
+    actor_user_id,
+    conversation_id,
+    skill_name,
+    selected_file_ids,
+    user_request,
+    registry_loader=load_default_skill_registry,
+    builder_class=WorkspaceContextBuilder,
+    config_loader=load_llm_config,
+    llm_service_class=LLMService,
+    create_conversation_fn=create_conversation,
+    get_conversation_fn=get_workspace_conversation,
+    append_user_fn=append_user_message,
+    append_assistant_fn=append_assistant_message,
+    list_messages_fn=list_conversation_messages,
+    budget_error_class=WorkspaceContextBudgetExceededError,
+):
+    """Persist one user turn and its assistant outcome in strict order."""
+    if conversation_id is None:
+        conversation = create_conversation_fn(
+            session, workspace_id, actor_user_id, title=None
+        )
+    else:
+        conversation = get_conversation_fn(
+            session, workspace_id, conversation_id, actor_user_id
+        )
+    conversation_id = conversation.id
+    append_user_fn(
+        session,
+        workspace_id,
+        conversation_id,
+        actor_user_id,
+        user_request,
+    )
+
+    context_result = None
+    error = None
+    status = "success"
+    try:
+        registry = registry_loader()
+        builder = builder_class(registry)
+        context_result = builder.build_with_diagnostics(
+            session=session,
+            workspace_id=workspace_id,
+            actor_user_id=actor_user_id,
+            skill_name=skill_name,
+            selected_file_ids=selected_file_ids,
+            user_request=user_request,
+        )
+        config = config_loader()
+        llm_service = llm_service_class(config)
+        answer = llm_service.generate_text(context_result.messages)
+        metadata = build_safe_chat_metadata(
+            context_result,
+            model=getattr(config, "model", None),
+            context_status="within_budget",
+        )
+    except budget_error_class as caught_error:
+        status = "blocked"
+        error = caught_error
+        answer = BLOCKED_MESSAGE
+        metadata = build_blocked_metadata(caught_error.report)
+    except Exception as caught_error:
+        status = "failed"
+        error = caught_error
+        answer = FAILED_MESSAGE
+        metadata = None
+
+    append_assistant_fn(
+        session,
+        workspace_id,
+        conversation_id,
+        actor_user_id,
+        answer,
+        status=status,
+        metadata=metadata,
+    )
+    messages = list_messages_fn(
+        session, workspace_id, conversation_id, actor_user_id
+    )
+    return {
+        "conversation_id": conversation_id,
+        "status": status,
+        "error": error,
+        "context_result": context_result,
+        "messages": messages,
+    }
 
 
 def format_context_diagnostics(compiled_skill, budget_report):
@@ -117,6 +263,15 @@ if current_workspace_id is None:
     st.info("Please select a Workspace on the Workspaces page first.")
     st.stop()
 
+current_conversation_id = st.session_state.get(CONVERSATION_STATE_KEY)
+if isinstance(current_conversation_id, bool) or not isinstance(
+    current_conversation_id,
+    int,
+):
+    st.session_state.pop(CONVERSATION_STATE_KEY, None)
+    current_conversation_id = None
+
+message_rows = []
 try:
     with SessionLocal() as session:
         # 业务边界：页面展示任何 Workspace 内容前重新验证当前成员关系。
@@ -135,8 +290,35 @@ try:
             shared_file.id: shared_file.original_filename
             for shared_file in shared_files
         }
+        if current_conversation_id is not None:
+            try:
+                get_workspace_conversation(
+                    session,
+                    current_workspace_id,
+                    current_conversation_id,
+                    current_user_id,
+                )
+                stored_messages = list_conversation_messages(
+                    session,
+                    current_workspace_id,
+                    current_conversation_id,
+                    current_user_id,
+                )
+            except (ConversationNotFoundError, ChatServiceError):
+                st.session_state.pop(CONVERSATION_STATE_KEY, None)
+                current_conversation_id = None
+            else:
+                message_rows = [
+                    {
+                        "role": message.role,
+                        "content": message.content,
+                        "status": message.status,
+                    }
+                    for message in stored_messages
+                ]
 except (WorkspaceServiceError, FileServiceError):
     st.session_state["current_workspace_id"] = None
+    st.session_state.pop(CONVERSATION_STATE_KEY, None)
     st.error("The selected Workspace is unavailable or access was denied.")
     st.stop()
 except SQLAlchemyError:
@@ -169,6 +351,8 @@ user_request = st.text_area("Current Task", height=180)
 generate_submitted = st.button("Generate", type="primary")
 
 st.subheader("Result")
+context_result = None
+budget_error = None
 if generate_submitted:
     if not user_request.strip():
         st.warning("Current Task cannot be blank.")
@@ -176,16 +360,35 @@ if generate_submitted:
         try:
             with st.spinner("Generating AI response..."):
                 with SessionLocal() as session:
-                    generated_text, context_result = generate_ai_response(
+                    turn_result = submit_chat_turn(
                         session=session,
                         workspace_id=current_workspace_id,
                         actor_user_id=current_user_id,
+                        conversation_id=current_conversation_id,
                         skill_name=selected_skill_name,
                         selected_file_ids=selected_file_ids,
                         user_request=user_request,
                     )
+                    current_conversation_id = turn_result["conversation_id"]
+                    st.session_state[CONVERSATION_STATE_KEY] = (
+                        current_conversation_id
+                    )
+                    message_rows = [
+                        {
+                            "role": message.role,
+                            "content": message.content,
+                            "status": message.status,
+                        }
+                        for message in turn_result["messages"]
+                    ]
+                    context_result = turn_result["context_result"]
+                    if turn_result["status"] == "blocked":
+                        budget_error = turn_result["error"]
+                    elif turn_result["status"] == "failed":
+                        raise turn_result["error"]
         except (WorkspaceServiceError, FileServiceError):
             st.session_state["current_workspace_id"] = None
+            st.session_state.pop(CONVERSATION_STATE_KEY, None)
             st.error(
                 "Workspace access was denied or a selected file is unavailable."
             )
@@ -193,26 +396,6 @@ if generate_submitted:
             st.error("The selected Skill is unavailable.")
         except SkillPromptCompileError:
             st.error("The selected Skill could not be prepared.")
-        except WorkspaceContextBudgetExceededError as error:
-            st.error(
-                "The selected context exceeds the configured token budget. "
-                "Reduce the number of selected files or shorten the request, "
-                "then try again."
-            )
-            with st.expander("Context Usage"):
-                st.write(
-                    "Estimated input: "
-                    f"{error.report.total_input_tokens} / "
-                    f"{error.report.max_input_tokens}"
-                )
-                st.write(
-                    f"Remaining: {error.report.remaining_input_tokens}"
-                )
-                st.write(
-                    f"Reserved output: {error.report.reserved_output_tokens}"
-                )
-                for violation in error.report.violations:
-                    st.write(format_budget_violation(violation))
         except ContextBudgetError:
             st.error("The context budget could not be evaluated.")
         except WorkspaceContextBuilderError:
@@ -227,9 +410,27 @@ if generate_submitted:
             st.error("The AI service returned an unusable response.")
         except SQLAlchemyError:
             st.error("The AI request could not be prepared.")
+        except ChatServiceError:
+            st.error("The chat history could not be saved.")
         else:
-            st.write(generated_text)
-            show_context_diagnostics(
-                context_result.compiled_skill,
-                context_result.budget_report,
-            )
+            if budget_error is not None:
+                st.error(BLOCKED_MESSAGE)
+                with st.expander("Context Usage"):
+                    st.write(
+                        "Estimated input: "
+                        f"{budget_error.report.total_input_tokens} / "
+                        f"{budget_error.report.max_input_tokens}"
+                    )
+                    for violation in budget_error.report.violations:
+                        st.write(format_budget_violation(violation))
+            elif context_result is not None:
+                show_context_diagnostics(
+                    context_result.compiled_skill,
+                    context_result.budget_report,
+                )
+
+for message_row in message_rows:
+    with st.chat_message(message_row["role"]):
+        if message_row["status"] in {"blocked", "failed"}:
+            st.caption(f'Status: {message_row["status"]}')
+        st.write(message_row["content"])

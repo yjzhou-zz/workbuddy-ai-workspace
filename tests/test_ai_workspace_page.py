@@ -285,3 +285,251 @@ def test_page_does_not_persist_old_answer_or_diagnostics():
     assert 'session_state["generated_text"]' not in source
     assert 'session_state["context_result"]' not in source
     assert "truncate" not in source.lower()
+
+
+def load_submit_function():
+    submit = load_page_function("submit_chat_turn", remove_defaults=True)
+    submit.__globals__.update(
+        {
+            "build_safe_chat_metadata": load_page_function(
+                "build_safe_chat_metadata"
+            ),
+            "build_blocked_metadata": load_page_function(
+                "build_blocked_metadata"
+            ),
+            "BLOCKED_MESSAGE": "Blocked safely.",
+            "FAILED_MESSAGE": "Failed safely.",
+        }
+    )
+    return submit
+
+
+def test_page_uses_integer_only_conversation_state_and_chat_services():
+    source = load_page_source()
+
+    assert 'CONVERSATION_STATE_KEY = "ai_workspace_conversation_id"' in source
+    assert "get_workspace_conversation(" in source
+    assert "list_conversation_messages(" in source
+    assert "session_state[CONVERSATION_STATE_KEY]" in source
+    assert "session.add(" not in source
+    assert "ChatMessage(" not in source
+    assert "Conversation(" not in source
+
+
+def test_safe_chat_metadata_uses_same_diagnostics_without_content():
+    formatter = load_page_function("build_safe_chat_metadata")
+    compiled, report = make_diagnostics()
+    result = SimpleNamespace(compiled_skill=compiled, budget_report=report)
+
+    metadata = formatter(result, "fake-model", "within_budget")
+
+    assert metadata["model"] == "fake-model"
+    assert metadata["input_tokens"] == 101
+    assert metadata["skill_saved_tokens"] == 60
+    assert metadata["context_status"] == "within_budget"
+    serialized = repr(metadata)
+    assert compiled.instruction not in serialized
+    assert "messages" not in metadata
+    assert not {"api_key", "authorization", "file_content"} & metadata.keys()
+
+
+def test_success_turn_persists_in_strict_order_and_calls_once():
+    submit = load_submit_function()
+    compiled, report = make_diagnostics()
+    context_result = SimpleNamespace(
+        messages=({"role": "user", "content": "request"},),
+        compiled_skill=compiled,
+        budget_report=report,
+    )
+    events = []
+    stored_messages = [SimpleNamespace(role="user"), SimpleNamespace(role="assistant")]
+
+    class FakeBuilder:
+        def __init__(self, registry):
+            events.append(("builder_init", registry))
+
+        def build_with_diagnostics(self, **kwargs):
+            events.append(("build", kwargs))
+            return context_result
+
+    class FakeLLM:
+        def __init__(self, config):
+            events.append(("llm_init", config))
+
+        def generate_text(self, messages):
+            events.append(("llm", messages))
+            return "answer"
+
+    def create(*args, **kwargs):
+        events.append(("create", args, kwargs))
+        return SimpleNamespace(id=55)
+
+    def append_user(*args):
+        events.append(("user", args))
+
+    def append_assistant(*args, **kwargs):
+        events.append(("assistant", args, kwargs))
+
+    def list_messages(*args):
+        events.append(("list", args))
+        return stored_messages
+
+    config = SimpleNamespace(model="fake-model")
+    outcome = submit(
+        "session", 1, 2, None, "skill", [9, 7], "request",
+        lambda: "registry", FakeBuilder, lambda: config, FakeLLM,
+        create, lambda *args: None, append_user, append_assistant,
+        list_messages, WorkspaceContextBudgetExceededError,
+    )
+
+    event_names = [event[0] for event in events]
+    assert event_names == [
+        "create", "user", "builder_init", "build", "llm_init", "llm",
+        "assistant", "list",
+    ]
+    assert event_names.count("build") == 1
+    assert event_names.count("llm") == 1
+    assert outcome["conversation_id"] == 55
+    assert outcome["messages"] is stored_messages
+    assistant_kwargs = next(
+        event[2] for event in events if event[0] == "assistant"
+    )
+    assert assistant_kwargs["status"] == "success"
+    assert assistant_kwargs["metadata"]["input_tokens"] == 101
+
+
+def test_existing_conversation_is_reused_without_create():
+    submit = load_submit_function()
+    compiled, report = make_diagnostics()
+    result = SimpleNamespace(
+        messages=(), compiled_skill=compiled, budget_report=report
+    )
+    calls = []
+
+    class Builder:
+        def __init__(self, registry):
+            del registry
+
+        def build_with_diagnostics(self, **kwargs):
+            return result
+
+    class LLM:
+        def __init__(self, config):
+            del config
+
+        def generate_text(self, messages):
+            del messages
+            return "answer"
+
+    outcome = submit(
+        "session", 1, 2, 44, "skill", [], "request",
+        lambda: object(), Builder, lambda: object(), LLM,
+        lambda *args, **kwargs: pytest.fail("must not create"),
+        lambda *args: SimpleNamespace(id=44),
+        lambda *args: calls.append("user"),
+        lambda *args, **kwargs: calls.append("assistant"),
+        lambda *args: [], WorkspaceContextBudgetExceededError,
+    )
+
+    assert outcome["conversation_id"] == 44
+    assert calls == ["user", "assistant"]
+
+
+def test_user_save_failure_stops_builder_and_llm():
+    submit = load_submit_function()
+    calls = []
+
+    class ForbiddenBuilder:
+        def __init__(self, registry):
+            calls.append(("builder", registry))
+
+    with pytest.raises(RuntimeError, match="user save failed"):
+        submit(
+            "session", 1, 2, None, "skill", [], "request",
+            lambda: object(), ForbiddenBuilder, lambda: object(), object,
+            lambda *args, **kwargs: SimpleNamespace(id=1),
+            lambda *args: None,
+            lambda *args: (_ for _ in ()).throw(
+                RuntimeError("user save failed")
+            ),
+            lambda *args, **kwargs: calls.append("assistant"),
+            lambda *args: [], WorkspaceContextBudgetExceededError,
+        )
+
+    assert calls == []
+
+
+def test_blocked_turn_skips_llm_and_saves_blocked_assistant():
+    submit = load_submit_function()
+    report = ContextBudgetReport(
+        workspace_prompt_tokens=1, skill_tokens=2, file_tokens=100,
+        user_request_tokens=3, total_input_tokens=120,
+        max_input_tokens=100, reserved_output_tokens=20,
+        max_context_tokens=120, remaining_input_tokens=-20,
+        violations=(BudgetViolation("files", 100, 80),),
+    )
+    calls = []
+
+    class BlockedBuilder:
+        def __init__(self, registry):
+            del registry
+
+        def build_with_diagnostics(self, **kwargs):
+            del kwargs
+            raise WorkspaceContextBudgetExceededError(report)
+
+    outcome = submit(
+        "session", 1, 2, None, "skill", [7], "request",
+        lambda: object(), BlockedBuilder, lambda: calls.append("config"),
+        lambda config: calls.append(("llm", config)),
+        lambda *args, **kwargs: SimpleNamespace(id=5), lambda *args: None,
+        lambda *args: calls.append("user"),
+        lambda *args, **kwargs: calls.append(("assistant", kwargs)),
+        lambda *args: [], WorkspaceContextBudgetExceededError,
+    )
+
+    assert outcome["status"] == "blocked"
+    assert "config" not in calls
+    assistant = next(item for item in calls if isinstance(item, tuple))
+    assert assistant[1]["status"] == "blocked"
+    assert assistant[1]["metadata"]["context_status"] == "blocked"
+
+
+def test_llm_failure_saves_safe_failed_assistant_once():
+    submit = load_submit_function()
+    compiled, report = make_diagnostics()
+    result = SimpleNamespace(
+        messages=(), compiled_skill=compiled, budget_report=report
+    )
+    assistant_calls = []
+
+    class Builder:
+        def __init__(self, registry):
+            del registry
+
+        def build_with_diagnostics(self, **kwargs):
+            del kwargs
+            return result
+
+    class FailingLLM:
+        def __init__(self, config):
+            del config
+
+        def generate_text(self, messages):
+            del messages
+            raise RuntimeError("SECRET traceback detail")
+
+    outcome = submit(
+        "session", 1, 2, None, "skill", [], "request",
+        lambda: object(), Builder, lambda: object(), FailingLLM,
+        lambda *args, **kwargs: SimpleNamespace(id=6), lambda *args: None,
+        lambda *args: None,
+        lambda *args, **kwargs: assistant_calls.append((args, kwargs)),
+        lambda *args: [], WorkspaceContextBudgetExceededError,
+    )
+
+    assert outcome["status"] == "failed"
+    assert len(assistant_calls) == 1
+    args, kwargs = assistant_calls[0]
+    assert "SECRET" not in args[4]
+    assert kwargs == {"status": "failed", "metadata": None}
