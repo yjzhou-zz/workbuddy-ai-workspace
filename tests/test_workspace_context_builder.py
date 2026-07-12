@@ -6,6 +6,11 @@ import pytest
 from sqlalchemy.orm import Session
 
 from src.db import create_engine_for_url, initialize_database
+from src.context_budget import (
+    BudgetViolation,
+    ContextBudgetError,
+    ContextBudgetReport,
+)
 from src.document_parser import UnsupportedDocumentTypeError
 from src.file_service import (
     SharedFileNotFoundError,
@@ -15,13 +20,19 @@ from src.file_service import (
 from src.llm_config import LLMConfig
 from src.llm_service import LLMService
 from src.skill_loader import SkillDefinition
-from src.skill_registry import SkillRegistry
+from src.skill_prompt_compiler import (
+    CompiledSkillPrompt,
+    SkillPromptCompileError,
+)
+from src.skill_registry import SkillNotFoundError, SkillRegistry, load_default_skill_registry
 from src.system_prompt_service import set_workspace_system_prompt
 from src.models import User, Workspace, WorkspaceMember
 from src.workspace_service import WorkspaceAccessError
 from src.workspace_context_builder import (
     ContextFileDecodeError,
     InvalidContextInputError,
+    WorkspaceContextBudgetExceededError,
+    WorkspaceContextBuildResult,
     WorkspaceContextBuilder,
     WorkspaceContextBuilderError,
 )
@@ -33,7 +44,12 @@ def registry():
     definition = SkillDefinition(
         name="example-skill",
         description="Example skill.",
-        instructions="Follow the selected skill workflow.",
+        instructions=(
+            "# Example Skill\n\n"
+            "## Purpose\n\nCompiled purpose.\n\n"
+            "## Workflow\n\nFollow the selected skill workflow.\n\n"
+            "## Example\n\nFULL-SKILL-ONLY-CONTENT"
+        ),
         source_path=Path("skills/example-skill/SKILL.md"),
     )
     return SkillRegistry([definition])
@@ -265,6 +281,7 @@ def test_skill_instructions_are_added_without_source_path(
     content = messages[0]["content"]
     assert "Selected Skill Instructions" in content
     assert "Follow the selected skill workflow." in content
+    assert "FULL-SKILL-ONLY-CONTENT" not in content
     assert "SKILL.md" not in content
 
 
@@ -630,3 +647,244 @@ def test_no_files_has_no_empty_reference_block(
     assert messages[1] == {"role": "user", "content": "Only this task."}
     assert "Reference Files" not in messages[1]["content"]
     assert "[File:" not in messages[1]["content"]
+
+
+def make_budget_report(*violations, total=20):
+    return ContextBudgetReport(
+        workspace_prompt_tokens=2,
+        skill_tokens=4,
+        file_tokens=6,
+        user_request_tokens=2,
+        total_input_tokens=total,
+        max_input_tokens=100,
+        reserved_output_tokens=20,
+        max_context_tokens=120,
+        remaining_input_tokens=100 - total,
+        violations=tuple(violations),
+    )
+
+
+class FakeCompiler:
+    def __init__(self, error=None):
+        self.error = error
+        self.calls = []
+
+    def compile(self, skill):
+        self.calls.append(skill)
+        if self.error is not None:
+            raise self.error
+        return CompiledSkillPrompt(
+            name=skill.name,
+            instruction="# Compiled\n\n## Workflow\n\nCOMPILED-ONLY",
+            included_sections=("Workflow",),
+            original_tokens=20,
+            compiled_tokens=8,
+        )
+
+
+class FakeBudget:
+    def __init__(self, report=None, error=None):
+        self.report = report or make_budget_report()
+        self.error = error
+        self.calls = []
+
+    def evaluate(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return self.report
+
+
+def test_diagnostics_use_compiler_and_budget_with_final_messages(
+    registry, session, workspace_context
+):
+    workspace, owner, _, _ = workspace_context
+    compiler = FakeCompiler()
+    budget = FakeBudget()
+    builder = WorkspaceContextBuilder(
+        registry,
+        skill_prompt_compiler=compiler,
+        context_budget=budget,
+    )
+
+    result = builder.build_with_diagnostics(
+        session,
+        workspace.id,
+        owner.id,
+        "example-skill",
+        [],
+        "Do the task.",
+    )
+
+    assert isinstance(result, WorkspaceContextBuildResult)
+    assert compiler.calls == [registry.get("example-skill")]
+    assert "COMPILED-ONLY" in result.messages[0]["content"]
+    assert "FULL-SKILL-ONLY-CONTENT" not in result.messages[0]["content"]
+    assert result.compiled_skill.instruction == budget.calls[0]["skill_instruction"]
+    assert budget.calls[0]["messages"] == result.messages
+    assert budget.calls[0]["file_contents"] == []
+    assert result.budget_report is budget.report
+
+
+def test_workspace_prompt_precedes_compiled_skill(
+    registry, session, workspace_context
+):
+    workspace, owner, _, _ = workspace_context
+    set_workspace_system_prompt(session, workspace.id, owner.id, "PROMPT-FIRST")
+    builder = WorkspaceContextBuilder(
+        registry,
+        skill_prompt_compiler=FakeCompiler(),
+        context_budget=FakeBudget(),
+    )
+
+    result = builder.build_with_diagnostics(
+        session, workspace.id, owner.id, "example-skill", [], "Task"
+    )
+
+    system_content = result.messages[0]["content"]
+    assert system_content.index("PROMPT-FIRST") < system_content.index("COMPILED-ONLY")
+
+
+def test_budget_receives_file_bodies_in_selection_order(
+    registry, session, workspace_context, tmp_path
+):
+    workspace, owner, _, _ = workspace_context
+    first = upload_context_file(
+        session, workspace, owner, tmp_path, "first.txt", b"FIRST-BODY"
+    )
+    second = upload_context_file(
+        session, workspace, owner, tmp_path, "second.md", b"SECOND-BODY"
+    )
+    budget = FakeBudget()
+    builder = WorkspaceContextBuilder(
+        registry,
+        tmp_path,
+        FakeCompiler(),
+        budget,
+    )
+    selected_ids = [second.id, first.id]
+
+    result = builder.build_with_diagnostics(
+        session,
+        workspace.id,
+        owner.id,
+        "example-skill",
+        selected_ids,
+        "Task",
+    )
+
+    assert budget.calls[0]["file_contents"] == ["SECOND-BODY", "FIRST-BODY"]
+    assert result.messages[1]["content"].index("second.md") < result.messages[1]["content"].index("first.txt")
+    assert selected_ids == [second.id, first.id]
+
+
+def test_build_messages_remains_list_compatible(
+    registry, session, workspace_context
+):
+    workspace, owner, _, _ = workspace_context
+    builder = WorkspaceContextBuilder(
+        registry,
+        skill_prompt_compiler=FakeCompiler(),
+        context_budget=FakeBudget(),
+    )
+
+    messages = builder.build_messages(
+        session, workspace.id, owner.id, "example-skill", [], "Task"
+    )
+
+    assert isinstance(messages, list)
+    assert [message["role"] for message in messages] == ["system", "user"]
+
+
+def test_over_budget_raises_safe_error_without_truncation(
+    registry, session, workspace_context, tmp_path
+):
+    workspace, owner, _, _ = workspace_context
+    shared_file = upload_context_file(
+        session, workspace, owner, tmp_path, "large.txt", b"SECRET-FILE-BODY"
+    )
+    violation = BudgetViolation("files", 12, 10)
+    report = make_budget_report(violation, total=30)
+    builder = WorkspaceContextBuilder(
+        registry,
+        tmp_path,
+        FakeCompiler(),
+        FakeBudget(report),
+    )
+
+    with pytest.raises(WorkspaceContextBudgetExceededError) as error_info:
+        builder.build_messages(
+            session,
+            workspace.id,
+            owner.id,
+            "example-skill",
+            [shared_file.id],
+            "SECRET-USER-REQUEST",
+        )
+
+    error = error_info.value
+    assert error.report is report
+    assert "files 12/10" in str(error)
+    assert "SECRET-FILE-BODY" not in str(error)
+    assert "SECRET-USER-REQUEST" not in str(error)
+    assert session.get(type(shared_file), shared_file.id) is not None
+
+
+@pytest.mark.parametrize(
+    ("compiler_error", "budget_error", "expected_error"),
+    [
+        (SkillPromptCompileError("compile failed"), None, SkillPromptCompileError),
+        (None, ContextBudgetError("budget failed"), ContextBudgetError),
+    ],
+)
+def test_compiler_and_budget_errors_propagate(
+    registry,
+    session,
+    workspace_context,
+    compiler_error,
+    budget_error,
+    expected_error,
+):
+    workspace, owner, _, _ = workspace_context
+    builder = WorkspaceContextBuilder(
+        registry,
+        skill_prompt_compiler=FakeCompiler(compiler_error),
+        context_budget=FakeBudget(error=budget_error),
+    )
+
+    with pytest.raises(expected_error):
+        builder.build_messages(
+            session, workspace.id, owner.id, "example-skill", [], "Task"
+        )
+
+
+def test_unknown_skill_preserves_registry_error(
+    builder, session, workspace_context
+):
+    workspace, owner, _, _ = workspace_context
+
+    with pytest.raises(SkillNotFoundError):
+        builder.build_messages(
+            session, workspace.id, owner.id, "missing-skill", [], "Task"
+        )
+
+
+def test_real_default_modules_compile_and_budget_context(
+    session, workspace_context
+):
+    workspace, owner, _, _ = workspace_context
+    builder = WorkspaceContextBuilder(load_default_skill_registry())
+
+    result = builder.build_with_diagnostics(
+        session,
+        workspace.id,
+        owner.id,
+        "document-summary",
+        [],
+        "Summarize the available context.",
+    )
+
+    assert result.compiled_skill.compiled_tokens < result.compiled_skill.original_tokens
+    assert result.budget_report.within_budget is True
+    assert "## Example" not in result.messages[0]["content"]
+    assert "## Workflow" in result.messages[0]["content"]
