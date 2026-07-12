@@ -1,6 +1,13 @@
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.artifact_service import (
+    ArtifactNotFoundError,
+    ArtifactServiceError,
+    InvalidArtifactInputError,
+    InvalidArtifactSourceError,
+    create_artifact_from_assistant_message,
+)
 from src.chat_service import (
     ChatServiceError,
     ConversationNotFoundError,
@@ -35,6 +42,7 @@ from src.workspace_service import WorkspaceServiceError, get_workspace_for_user
 
 CONVERSATION_STATE_KEY = "ai_workspace_conversation_id"
 CONVERSATION_SELECTOR_KEY = "ai_workspace_conversation_selector"
+ARTIFACT_SOURCE_STATE_KEY = "ai_workspace_artifact_source_message_id"
 BLOCKED_MESSAGE = (
     "The selected context exceeds the configured token budget. "
     "Reduce the number of selected files or shorten the request, then try again."
@@ -53,12 +61,47 @@ def clear_conversation_selection() -> None:
     """Enter blank new-conversation state without creating database rows."""
     st.session_state.pop(CONVERSATION_STATE_KEY, None)
     st.session_state.pop(CONVERSATION_SELECTOR_KEY, None)
+    st.session_state.pop(ARTIFACT_SOURCE_STATE_KEY, None)
+
+
+def select_artifact_source(message_id: int) -> None:
+    """Store only the selected database ChatMessage identifier."""
+    if isinstance(message_id, bool) or not isinstance(message_id, int):
+        st.session_state.pop(ARTIFACT_SOURCE_STATE_KEY, None)
+        return
+    st.session_state[ARTIFACT_SOURCE_STATE_KEY] = message_id
+
+
+def clear_artifact_source() -> None:
+    """Close the Artifact form without changing chat data."""
+    st.session_state.pop(ARTIFACT_SOURCE_STATE_KEY, None)
+
+
+def save_message_as_artifact(
+    session,
+    workspace_id,
+    actor_user_id,
+    source_message_id,
+    title,
+    artifact_type,
+    artifact_creator=create_artifact_from_assistant_message,
+):
+    """Save one verified assistant message without accepting its content."""
+    return artifact_creator(
+        session,
+        workspace_id,
+        actor_user_id,
+        source_message_id,
+        title,
+        artifact_type,
+    )
 
 
 def message_rows_from_records(messages):
     """Detach display-only message values from ORM records."""
     return [
         {
+            "id": message.id,
             "role": message.role,
             "content": message.content,
             "status": message.status,
@@ -555,8 +598,78 @@ if generate_submitted:
                     context_result.budget_report,
                 )
 
+pending_artifact_message_id = st.session_state.get(
+    ARTIFACT_SOURCE_STATE_KEY
+)
+artifact_source_ids = {
+    message_row["id"]
+    for message_row in message_rows
+    if message_row["role"] == "assistant"
+    and message_row["status"] == "success"
+}
+if (
+    isinstance(pending_artifact_message_id, bool)
+    or not isinstance(pending_artifact_message_id, int)
+    or pending_artifact_message_id not in artifact_source_ids
+):
+    st.session_state.pop(ARTIFACT_SOURCE_STATE_KEY, None)
+    pending_artifact_message_id = None
+
 for message_row in message_rows:
     with st.chat_message(message_row["role"]):
         if message_row["status"] in {"blocked", "failed"}:
             st.caption(f'Status: {message_row["status"]}')
         st.write(message_row["content"])
+        if (
+            message_row["role"] == "assistant"
+            and message_row["status"] == "success"
+        ):
+            message_id = message_row["id"]
+            st.button(
+                "Save as Artifact",
+                key=f"open_artifact_form_{message_id}",
+                on_click=select_artifact_source,
+                args=(message_id,),
+            )
+            if pending_artifact_message_id == message_id:
+                with st.form(f"artifact_form_{message_id}"):
+                    artifact_title = st.text_input(
+                        "Title",
+                        key=f"artifact_title_{message_id}",
+                    )
+                    artifact_type = st.selectbox(
+                        "Type",
+                        options=["markdown", "summary", "report", "code"],
+                        index=0,
+                        key=f"artifact_type_{message_id}",
+                    )
+                    save_artifact = st.form_submit_button("Save")
+                    cancel_artifact = st.form_submit_button("Cancel")
+
+                if cancel_artifact:
+                    clear_artifact_source()
+                    st.rerun()
+                if save_artifact:
+                    try:
+                        with SessionLocal() as artifact_session:
+                            saved_artifact = save_message_as_artifact(
+                                artifact_session,
+                                current_workspace_id,
+                                current_user_id,
+                                message_id,
+                                artifact_title,
+                                artifact_type,
+                            )
+                    except (
+                        InvalidArtifactInputError,
+                        InvalidArtifactSourceError,
+                        ArtifactNotFoundError,
+                    ):
+                        st.error("The Artifact could not be saved.")
+                    except (WorkspaceServiceError, ArtifactServiceError):
+                        st.error("The Artifact could not be saved.")
+                    except SQLAlchemyError:
+                        st.error("The Artifact could not be saved.")
+                    else:
+                        clear_artifact_source()
+                        st.success(f'Artifact “{saved_artifact.title}” saved.')

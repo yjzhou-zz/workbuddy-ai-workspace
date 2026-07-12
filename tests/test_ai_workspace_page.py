@@ -576,7 +576,7 @@ def test_history_selector_uses_integer_ids_and_dedicated_state_key():
     assert '"title": conversation.title' in source
 
 
-def test_new_conversation_callback_only_clears_two_identifier_keys():
+def test_new_conversation_callback_clears_page_identifier_keys():
     clear_selection = load_page_function("clear_conversation_selection")
 
     class FakeState(dict):
@@ -585,6 +585,7 @@ def test_new_conversation_callback_only_clears_two_identifier_keys():
     state = FakeState(
         ai_workspace_conversation_id=10,
         ai_workspace_conversation_selector=10,
+        ai_workspace_artifact_source_message_id=99,
         unrelated="keep",
     )
     clear_selection.__globals__.update(
@@ -592,6 +593,9 @@ def test_new_conversation_callback_only_clears_two_identifier_keys():
             "st": SimpleNamespace(session_state=state),
             "CONVERSATION_STATE_KEY": "ai_workspace_conversation_id",
             "CONVERSATION_SELECTOR_KEY": "ai_workspace_conversation_selector",
+            "ARTIFACT_SOURCE_STATE_KEY": (
+                "ai_workspace_artifact_source_message_id"
+            ),
         }
     )
 
@@ -634,3 +638,125 @@ def test_invalid_workspace_conversation_state_is_cleared_safely():
     assert "selector_conversation_id not in conversation_ids" in source
     assert "st.session_state.pop(CONVERSATION_STATE_KEY, None)" in source
     assert "st.session_state.pop(CONVERSATION_SELECTOR_KEY, None)" in source
+
+
+def test_only_success_assistant_messages_offer_artifact_save():
+    source = load_page_source()
+    render_start = source.index("for message_row in message_rows:")
+    render_block = source[render_start:]
+
+    assert 'message_row["role"] == "assistant"' in render_block
+    assert 'message_row["status"] == "success"' in render_block
+    assert '"Save as Artifact"' in render_block
+    assert 'message_row["status"] in {"blocked", "failed"}' in render_block
+
+
+def test_message_rows_keep_only_safe_scalars_including_integer_id():
+    converter = load_page_function("message_rows_from_records")
+    message = SimpleNamespace(
+        id=17,
+        role="assistant",
+        content="Saved answer",
+        status="success",
+    )
+
+    assert converter([message]) == [{
+        "id": 17,
+        "role": "assistant",
+        "content": "Saved answer",
+        "status": "success",
+    }]
+
+
+def test_pending_artifact_state_stores_only_integer_message_id():
+    selector = load_page_function("select_artifact_source")
+    state = {}
+    selector.__globals__.update({
+        "st": SimpleNamespace(session_state=state),
+        "ARTIFACT_SOURCE_STATE_KEY": "ai_workspace_artifact_source_message_id",
+    })
+
+    selector(23)
+
+    assert state == {"ai_workspace_artifact_source_message_id": 23}
+    selector(SimpleNamespace(id=24, content="must not persist"))
+    assert state == {}
+
+
+def test_artifact_form_has_required_fields_types_and_default():
+    source = load_page_source()
+
+    assert 'ARTIFACT_SOURCE_STATE_KEY = "ai_workspace_artifact_source_message_id"' in source
+    assert 'st.text_input(\n                        "Title"' in source
+    assert '"Type",\n                        options=["markdown", "summary", "report", "code"]' in source
+    assert "index=0" in source
+    assert 'st.form_submit_button("Save")' in source
+    assert 'st.form_submit_button("Cancel")' in source
+
+
+def test_save_helper_passes_only_safe_artifact_service_parameters():
+    save = load_page_function("save_message_as_artifact", remove_defaults=True)
+    calls = []
+
+    def creator(*args):
+        calls.append(args)
+        return "artifact"
+
+    result = save(
+        "session",
+        11,
+        22,
+        33,
+        "Summary title",
+        "summary",
+        creator,
+    )
+
+    assert result == "artifact"
+    assert calls == [(
+        "session", 11, 22, 33, "Summary title", "summary"
+    )]
+    parameters = save.__code__.co_varnames[: save.__code__.co_argcount]
+    assert "content" not in parameters
+    assert "created_by_user_id" not in parameters
+    assert "source_conversation_id" not in parameters
+
+
+def test_cancel_and_success_clear_pending_artifact_id():
+    source = load_page_source()
+
+    assert "if cancel_artifact:\n                    clear_artifact_source()" in source
+    assert "else:\n                        clear_artifact_source()" in source
+    assert "saved_artifact.title" in source
+
+
+def test_pending_source_is_validated_against_current_success_messages():
+    source = load_page_source()
+
+    assert "artifact_source_ids = {" in source
+    assert 'message_row["id"]' in source
+    assert "pending_artifact_message_id not in artifact_source_ids" in source
+    assert "st.session_state.pop(ARTIFACT_SOURCE_STATE_KEY, None)" in source
+
+
+def test_artifact_interactions_do_not_generate_or_append_chat():
+    source = load_page_source()
+    artifact_start = source.index("pending_artifact_message_id =")
+    artifact_block = source[artifact_start:]
+
+    assert "save_message_as_artifact(" in artifact_block
+    assert "build_with_diagnostics(" not in artifact_block
+    assert "generate_text(" not in artifact_block
+    assert "append_user_message(" not in artifact_block
+    assert "append_assistant_message(" not in artifact_block
+    assert "Artifact(" not in artifact_block
+
+
+def test_artifact_errors_use_safe_fixed_message():
+    source = load_page_source()
+
+    assert "InvalidArtifactInputError" in source
+    assert "InvalidArtifactSourceError" in source
+    assert "ArtifactNotFoundError" in source
+    assert source.count('st.error("The Artifact could not be saved.")') == 3
+    assert "traceback" not in source
