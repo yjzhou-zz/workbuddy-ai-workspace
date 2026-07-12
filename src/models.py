@@ -5,6 +5,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    JSON,
     String,
     Text,
 )
@@ -42,6 +43,14 @@ class User(Base):
     updated_system_prompts: Mapped[list["WorkspaceSystemPrompt"]] = (
         relationship(back_populates="updated_by")
     )
+    created_conversations: Mapped[list["Conversation"]] = relationship(
+        back_populates="creator",
+        foreign_keys="Conversation.created_by_user_id",
+    )
+    created_chat_messages: Mapped[list["ChatMessage"]] = relationship(
+        back_populates="created_by",
+        foreign_keys="ChatMessage.created_by_user_id",
+    )
 
 
 class Workspace(Base):
@@ -72,6 +81,11 @@ class Workspace(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
         uselist=False,
+    )
+    conversations: Mapped[list["Conversation"]] = relationship(
+        back_populates="workspace",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
 
@@ -157,4 +171,89 @@ class WorkspaceSystemPrompt(Base):
     )
     updated_by: Mapped[User] = relationship(
         back_populates="updated_system_prompts"
+    )
+
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id"),
+        nullable=False,
+    )
+    title: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    workspace: Mapped[Workspace] = relationship(
+        back_populates="conversations"
+    )
+    creator: Mapped[User] = relationship(
+        back_populates="created_conversations",
+        foreign_keys=[created_by_user_id],
+    )
+    messages: Mapped[list["ChatMessage"]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="ChatMessage.created_at, ChatMessage.id",
+    )
+
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('user', 'assistant')",
+            name="ck_chat_messages_role",
+        ),
+        CheckConstraint(
+            "status IN ('success', 'blocked', 'failed')",
+            name="ck_chat_messages_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    role: Mapped[str] = mapped_column(String(20), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="success",
+    )
+    created_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id"),
+        nullable=True,
+    )
+    metadata_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+
+    conversation: Mapped[Conversation] = relationship(
+        back_populates="messages"
+    )
+    created_by: Mapped[User | None] = relationship(
+        back_populates="created_chat_messages",
+        foreign_keys=[created_by_user_id],
     )
