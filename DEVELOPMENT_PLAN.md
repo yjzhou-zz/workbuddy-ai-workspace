@@ -61,11 +61,11 @@ requirements.txt
 - Non-members cannot access Workspace files.
 - Page-level controls improve the user experience, while service-layer operations independently revalidate membership and Owner permission.
 
-**MVP parsing scope:**
+**MVP context extraction scope:**
 
-- Only PDF content is parsed during the MVP.
-- TXT and Markdown retain upload, listing, download, and Owner deletion; their content parsing is deferred until after the MVP.
-- The first Workspace Context and RAG implementation uses only parsed PDF text. TXT and Markdown parsing is not complete.
+- PDF content is parsed into ordered pages with PyMuPDF.
+- UTF-8 TXT and Markdown content is decoded and included by `WorkspaceContextBuilder` when selected.
+- PDF, TXT, and Markdown are available for Workspace-scoped AI context; OCR, image extraction, and table reconstruction remain outside the MVP.
 
 **Acceptance results:**
 
@@ -76,7 +76,7 @@ requirements.txt
 
 - Parsing supports ordinary text PDFs only; OCR, scanned-document text recognition, images, and table structure extraction are not supported.
 - Password-protected PDFs cannot be decrypted.
-- TXT and Markdown do not enter Workspace Context or RAG.
+- TXT and Markdown must be valid UTF-8 to enter Workspace Context.
 - Deletion is permanent with no recycle bin; bulk deletion and background orphan-file cleanup are not available.
 
 ### Phase 2A: SharedFile Metadata Model and Service
@@ -96,8 +96,8 @@ requirements.txt
 
 - Save supported files beneath `storage/workspaces/<workspace_id>/files/`.
 - Sanitize names, prevent absolute paths and traversal, and keep every resolved path inside the selected Workspace.
-- Parse PDF text by page with PyMuPDF. TXT and Markdown retain shared-file upload, listing, download, and Owner deletion only; their content parsing is deferred until after the MVP.
-- **Acceptance:** Supported files are stored safely; PDF text is parsed through Workspace-authorized reads; TXT and Markdown remain file-management-only formats; unsupported formats return a clear error; cross-Workspace reads and unsafe paths fail.
+- Parse PDF text by page with PyMuPDF and decode UTF-8 TXT and Markdown for later Workspace Context assembly.
+- **Acceptance:** Supported files are stored safely; PDF, TXT, and Markdown content enters AI Context only through Workspace-authorized reads; unsupported formats, invalid UTF-8, cross-Workspace reads, and unsafe paths fail clearly.
 
 ### Phase 2C: File Upload and Shared List Page
 
@@ -152,6 +152,12 @@ requirements.txt
 
 - OpenAI-compatible LLM Service with safe environment-variable configuration.
 - Filesystem-based Skill Registry with three instruction-only Skills.
+- Progressive Skill Loading through validated filesystem Skill definitions.
+- Section-aware Skill Compilation that keeps runtime sections while excluding long examples and non-runtime guidance.
+- Provider-independent heuristic token estimation.
+- Component-level Context Budget accounting for Workspace Prompt, compiled Skill, selected files, user request, and total input.
+- Reserved output-token capacity, a hard input limit, and block-before-LLM behavior.
+- Safe Context and Skill-compression diagnostics in the AI Workspace page.
 - `WorkspaceContextBuilder` for deterministic system and user message assembly.
 - Workspace shared System Prompt injection.
 - User-selected Workspace file context.
@@ -160,10 +166,15 @@ requirements.txt
 - Owner and Member access, validated through the service layer rather than trusting role data in page state.
 - Explicit Workspace scoping and isolation for prompts, files, and generated message context.
 - Safe failures that do not expose API keys, complete configuration, storage paths, or internal tracebacks.
+- Persistent Workspace Conversations and user/assistant ChatMessages.
+- `success`, `blocked`, and `failed` assistant execution records.
+- Conversation history listing, new-conversation state, switching, and database restoration after refresh.
+- Persistent Workspace Artifacts created from verified successful assistant messages.
+- Artifact list and detail views with creator and source Conversation/Message tracking.
+- Artifact content remains available when source chat records are deleted and source foreign keys become `NULL`.
 
 **Explicitly not implemented:**
 
-- Chat History.
 - Conversation Memory.
 - RAG or a Vector Database.
 - Tool Calling.
@@ -179,7 +190,41 @@ requirements.txt
 - Workspace isolation acceptance passed.
 - Real LLM generation acceptance passed.
 
+### Phase 4.5: Context Optimization and Budget Enforcement
+
+**Status: Complete.**
+
+- Estimate mixed-language tokens without coupling the application to a provider-specific tokenizer.
+- Compile full Skill Markdown into shorter runtime instructions using selected second-level sections.
+- Account for Workspace Prompt, Skill, files, user request, total input, and reserved output capacity.
+- Reject over-budget requests before LLM construction without truncating or silently dropping selected context.
+- Expose safe numeric diagnostics without storing Prompt, file bodies, messages, or secrets as diagnostic metadata.
+
+### Phase 4.6: Workspace Conversation History
+
+**Status: Complete.**
+
+- Persist `Conversation` and `ChatMessage` records in SQLite.
+- Store user messages and assistant `success`, `blocked`, and `failed` outcomes.
+- Let Owners and Members list, open, and continue Workspace Conversations.
+- Restore messages from the database after refresh; Streamlit session state stores integer identifiers only.
+- Revalidate Workspace membership and constrain every Conversation query by `workspace_id` and resource ID.
+
+### Phase 4.7: Workspace AI Artifacts
+
+**Status: Complete.**
+
+- Persist user-selected AI results as Workspace `Artifact` records.
+- Create Artifacts only from verified successful assistant messages; content is copied by the service layer from the database message.
+- List and inspect Workspace Artifacts with creator, type, timestamps, content, and safe source references.
+- Preserve Artifact content when a source Conversation or Message is deleted by setting nullable source references to `NULL`.
+- Keep Artifact creation and reads isolated by current Workspace membership and explicit `workspace_id` constraints.
+
 ## Phase 5: Shared Skills
+
+**Status: Planned.**
+
+The filesystem Skill Registry, progressive loading, and runtime compilation are complete in Phase 4.5. This phase refers specifically to future database-backed, Workspace-managed Skill configuration.
 
 - Persist Workspace-scoped skill names, descriptions, and enabled state.
 - Add, enable, and disable shared Skills through lightweight controls.
@@ -188,9 +233,14 @@ requirements.txt
 
 ## Phase 6: Activity Log and Generated Results
 
+**Status: Partially Complete.**
+
+- Workspace AI Artifacts, saved-result persistence, source tracking, and the Artifact list/detail page are complete in Phase 4.7.
+- A general Workspace Activity Log and filesystem export of generated results remain planned.
+
 - Record important Workspace actions with time, member, action, and `workspace_id`.
-- Save selected AI responses as generated results in the database and beneath the Workspace's local output directory.
-- Provide Workspace-scoped activity and result views.
+- Save optional generated-result exports beneath the Workspace's local output directory.
+- Provide a Workspace-scoped activity view.
 - **Acceptance:** The create, upload, configure, ask, and save flow works end to end; results survive restart; activity and results remain isolated between Workspaces.
 
 ## Testing Discipline and Phase Gates
