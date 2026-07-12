@@ -2,11 +2,13 @@ import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.db import SessionLocal
+from src.context_budget import ContextBudgetError
 from src.document_parser import DocumentParseError
 from src.file_service import FileServiceError, list_files_for_workspace
 from src.llm_config import LLMConfigError, load_llm_config
 from src.llm_service import LLMRequestError, LLMResponseError, LLMService
 from src.skill_loader import SkillLoadError
+from src.skill_prompt_compiler import SkillPromptCompileError
 from src.skill_registry import (
     SkillNotFoundError,
     SkillRegistryError,
@@ -15,6 +17,7 @@ from src.skill_registry import (
 from src.storage_service import StorageServiceError
 from src.workspace_context_builder import (
     WorkspaceContextBuilder,
+    WorkspaceContextBudgetExceededError,
     WorkspaceContextBuilderError,
 )
 from src.workspace_service import WorkspaceServiceError, get_workspace_for_user
@@ -32,10 +35,10 @@ def generate_ai_response(
     config_loader=load_llm_config,
     llm_service_class=LLMService,
 ):
-    """Build Workspace messages and generate one response."""
+    """Build Workspace context once and generate one response."""
     registry = registry_loader()
     builder = builder_class(registry)
-    messages = builder.build_messages(
+    result = builder.build_with_diagnostics(
         session=session,
         workspace_id=workspace_id,
         actor_user_id=actor_user_id,
@@ -44,7 +47,62 @@ def generate_ai_response(
         user_request=user_request,
     )
     llm_service = llm_service_class(config_loader())
-    return llm_service.generate_text(messages)
+    answer = llm_service.generate_text(result.messages)
+    return answer, result
+
+
+def format_context_diagnostics(compiled_skill, budget_report):
+    """Return safe display-only values without retaining context text."""
+    return {
+        "estimated_input": (
+            f"{budget_report.total_input_tokens} / "
+            f"{budget_report.max_input_tokens}"
+        ),
+        "remaining_input": str(budget_report.remaining_input_tokens),
+        "reserved_output": str(budget_report.reserved_output_tokens),
+        "workspace_prompt": str(budget_report.workspace_prompt_tokens),
+        "compiled_skill": str(budget_report.skill_tokens),
+        "selected_files": str(budget_report.file_tokens),
+        "user_request": str(budget_report.user_request_tokens),
+        "original_skill": str(compiled_skill.original_tokens),
+        "runtime_skill": str(compiled_skill.compiled_tokens),
+        "saved_tokens": str(compiled_skill.saved_tokens),
+        "runtime_ratio": f"{compiled_skill.compression_ratio:.1%}",
+        "saved_percentage": f"{1 - compiled_skill.compression_ratio:.1%}",
+        "included_sections": ", ".join(compiled_skill.included_sections),
+    }
+
+
+def format_budget_violation(violation):
+    """Format one safe budget violation without context content."""
+    labels = {
+        "workspace_prompt": "Workspace Prompt",
+        "skill": "Compiled Skill",
+        "files": "Files",
+        "user_request": "User Request",
+        "total_input": "Total input",
+    }
+    label = labels.get(violation.component, violation.component)
+    return f"{label}: {violation.used_tokens} / {violation.limit_tokens} tokens"
+
+
+def show_context_diagnostics(compiled_skill, budget_report):
+    """Render safe numeric context and Skill compilation diagnostics."""
+    values = format_context_diagnostics(compiled_skill, budget_report)
+    with st.expander("Context Usage"):
+        st.write(f'Estimated input: {values["estimated_input"]}')
+        st.write(f'Remaining: {values["remaining_input"]}')
+        st.write(f'Reserved output: {values["reserved_output"]}')
+        st.write(f'Workspace Prompt: {values["workspace_prompt"]} tokens')
+        st.write(f'Compiled Skill: {values["compiled_skill"]} tokens')
+        st.write(f'Selected Files: {values["selected_files"]} tokens')
+        st.write(f'User Request: {values["user_request"]} tokens')
+        st.write(f'Original Skill: {values["original_skill"]} tokens')
+        st.write(f'Runtime Skill: {values["runtime_skill"]} tokens')
+        st.write(f'Saved: {values["saved_tokens"]} tokens')
+        st.write(f'Runtime ratio: {values["runtime_ratio"]}')
+        st.write(f'Saved percentage: {values["saved_percentage"]}')
+        st.write(f'Included sections: {values["included_sections"]}')
 
 
 st.title("AI Workspace")
@@ -118,7 +176,7 @@ if generate_submitted:
         try:
             with st.spinner("Generating AI response..."):
                 with SessionLocal() as session:
-                    generated_text = generate_ai_response(
+                    generated_text, context_result = generate_ai_response(
                         session=session,
                         workspace_id=current_workspace_id,
                         actor_user_id=current_user_id,
@@ -133,6 +191,30 @@ if generate_submitted:
             )
         except (SkillRegistryError, SkillLoadError, SkillNotFoundError):
             st.error("The selected Skill is unavailable.")
+        except SkillPromptCompileError:
+            st.error("The selected Skill could not be prepared.")
+        except WorkspaceContextBudgetExceededError as error:
+            st.error(
+                "The selected context exceeds the configured token budget. "
+                "Reduce the number of selected files or shorten the request, "
+                "then try again."
+            )
+            with st.expander("Context Usage"):
+                st.write(
+                    "Estimated input: "
+                    f"{error.report.total_input_tokens} / "
+                    f"{error.report.max_input_tokens}"
+                )
+                st.write(
+                    f"Remaining: {error.report.remaining_input_tokens}"
+                )
+                st.write(
+                    f"Reserved output: {error.report.reserved_output_tokens}"
+                )
+                for violation in error.report.violations:
+                    st.write(format_budget_violation(violation))
+        except ContextBudgetError:
+            st.error("The context budget could not be evaluated.")
         except WorkspaceContextBuilderError:
             st.error("The AI context could not be prepared.")
         except (DocumentParseError, StorageServiceError):
@@ -147,3 +229,7 @@ if generate_submitted:
             st.error("The AI request could not be prepared.")
         else:
             st.write(generated_text)
+            show_context_diagnostics(
+                context_result.compiled_skill,
+                context_result.budget_report,
+            )
