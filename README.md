@@ -30,16 +30,19 @@ This repository is an internship-scale Agent/LLM application project, not a prod
 
 ## Architecture
 
-```text
-User Request
-    → Workspace Permission Check
-    → WorkspaceContextBuilder
-    → Prompt / Skills / Files Assembly
-    → Context Budget Manager
-    → LLMService
-    → ChatMessage Persistence
-    → Save as Artifact
+```mermaid
+flowchart LR
+    REQUEST[User Request] --> PERMISSION[Workspace Permission Check]
+    PERMISSION --> CONTEXT[WorkspaceContextBuilder]
+    CONTEXT --> ASSEMBLY[Prompt / Skills / Files]
+    ASSEMBLY --> BUDGET[Context Budget]
+    BUDGET -->|Within budget| LLM[LLMService]
+    BUDGET -->|Over budget| BLOCKED[Blocked ChatMessage]
+    LLM --> CHAT[Conversation Persistence]
+    CHAT --> ARTIFACT[Optional Artifact]
 ```
+
+[See `docs/ARCHITECTURE.md` for the complete architecture and persistence flows.](docs/ARCHITECTURE.md)
 
 The main responsibilities are separated into small modules:
 
