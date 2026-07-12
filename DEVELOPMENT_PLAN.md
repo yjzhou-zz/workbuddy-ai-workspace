@@ -4,6 +4,8 @@
 
 The project delivers a lightweight Team AI Workspace MVP with Python 3.10, Streamlit, SQLite, SQLAlchemy, PyMuPDF, an OpenAI-compatible API, and local storage. Keep `app.py` as the Streamlit entry point, views in `pages/`, small service and persistence modules in `src/`, and tests in `tests/`.
 
+The current product is a **context-aware collaborative LLM application** with a lightweight Agent Harness context layer.
+
 Do not introduce React, FastAPI, PostgreSQL, Redis, Celery, Docker, LangGraph, vector databases, multi-agent workflows, real registration, or complex permissions during the MVP. Do not create `repositories.py`; continue using small, direct service-layer modules.
 
 Store SQLite at `storage/team_workspace.db` and files beneath `storage/workspaces/<workspace_id>/`. Every database query, write, and file path must explicitly scope by `workspace_id`. Read API keys only from environment variables such as `OPENAI_API_KEY`; never persist them in source, SQLite, logs, or configuration.
@@ -144,11 +146,38 @@ requirements.txt
 
 ## Phase 4: AI Chat and File Retrieval
 
-- Assemble AI context from the selected Workspace's System Prompt and shared parsed PDF files. The first retrieval/RAG scope excludes TXT and Markdown until dedicated parsers are implemented after the MVP.
-- Call an OpenAI-compatible API using environment-based settings.
-- Show the response and a summary of retrieved context sources.
-- Keep retrieval lightweight; do not add RAG frameworks, embeddings, vector databases, or multi-agent workflows.
-- **Acceptance:** A missing API key gives a clear error and is never persisted; only current-Workspace data is used; relevant shared files appear in the assembled context.
+**Status: Complete.**
+
+**Completed functionality:**
+
+- OpenAI-compatible LLM Service with safe environment-variable configuration.
+- Filesystem-based Skill Registry with three instruction-only Skills.
+- `WorkspaceContextBuilder` for deterministic system and user message assembly.
+- Workspace shared System Prompt injection.
+- User-selected Workspace file context.
+- PDF, UTF-8 TXT, and UTF-8 Markdown text extraction.
+- AI Workspace page with Skill selection, shared-file selection, task input, generation, result display, spinner state, and friendly error handling.
+- Owner and Member access, validated through the service layer rather than trusting role data in page state.
+- Explicit Workspace scoping and isolation for prompts, files, and generated message context.
+- Safe failures that do not expose API keys, complete configuration, storage paths, or internal tracebacks.
+
+**Explicitly not implemented:**
+
+- Chat History.
+- Conversation Memory.
+- RAG or a Vector Database.
+- Tool Calling.
+- Agent Loop.
+- Streaming Output.
+
+**Acceptance results:**
+
+- Automated: full suite `426 passed`.
+- `compileall` passed.
+- Owner manual acceptance passed.
+- Member manual acceptance passed.
+- Workspace isolation acceptance passed.
+- Real LLM generation acceptance passed.
 
 ## Phase 5: Shared Skills
 
