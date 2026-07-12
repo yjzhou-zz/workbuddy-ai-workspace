@@ -533,3 +533,104 @@ def test_llm_failure_saves_safe_failed_assistant_once():
     args, kwargs = assistant_calls[0]
     assert "SECRET" not in args[4]
     assert kwargs == {"status": "failed", "metadata": None}
+
+
+def test_page_lists_workspace_conversations_without_direct_queries():
+    source = load_page_source()
+
+    assert "list_workspace_conversations(" in source
+    assert "get_workspace_conversation(" in source
+    assert "list_conversation_messages(" in source
+    assert "select(Conversation" not in source
+    assert "session.query(" not in source
+    assert 'session_state["conversation_rows"]' not in source
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Planning", "Planning · #12"),
+        ("  Review  ", "Review · #12"),
+        (None, "Untitled conversation · #12"),
+        ("   ", "Untitled conversation · #12"),
+    ],
+)
+def test_conversation_label_uses_title_or_stable_fallback(title, expected):
+    formatter = load_page_function("format_conversation_label")
+
+    assert formatter(12, title) == expected
+
+
+def test_history_selector_uses_integer_ids_and_dedicated_state_key():
+    source = load_page_source()
+
+    assert (
+        'CONVERSATION_SELECTOR_KEY = "ai_workspace_conversation_selector"'
+        in source
+    )
+    assert "options=list(conversation_labels)" in source
+    assert "format_func=conversation_labels.__getitem__" in source
+    assert "key=CONVERSATION_SELECTOR_KEY" in source
+    assert "conversation_rows = [" in source
+    assert '"id": conversation.id' in source
+    assert '"title": conversation.title' in source
+
+
+def test_new_conversation_callback_only_clears_two_identifier_keys():
+    clear_selection = load_page_function("clear_conversation_selection")
+
+    class FakeState(dict):
+        pass
+
+    state = FakeState(
+        ai_workspace_conversation_id=10,
+        ai_workspace_conversation_selector=10,
+        unrelated="keep",
+    )
+    clear_selection.__globals__.update(
+        {
+            "st": SimpleNamespace(session_state=state),
+            "CONVERSATION_STATE_KEY": "ai_workspace_conversation_id",
+            "CONVERSATION_SELECTOR_KEY": "ai_workspace_conversation_selector",
+        }
+    )
+
+    clear_selection()
+
+    assert state == {"unrelated": "keep"}
+
+
+def test_new_conversation_button_does_not_create_or_generate():
+    source = load_page_source()
+    button_start = source.index('st.button(\n    "New conversation"')
+    button_end = source.index("conversation_labels =", button_start)
+    button_block = source[button_start:button_end]
+
+    assert "on_click=clear_conversation_selection" in button_block
+    assert "create_conversation(" not in button_block
+    assert "build_with_diagnostics(" not in button_block
+    assert "generate_text(" not in button_block
+    assert "append_user_message(" not in button_block
+
+
+def test_history_switch_only_reads_and_revalidates_selected_id():
+    source = load_page_source()
+    switch_start = source.index("if (\n        selected_conversation_id is not None")
+    switch_end = source.index("selected_skill_name =", switch_start)
+    switch_block = source[switch_start:switch_end]
+
+    assert "get_workspace_conversation(" in switch_block
+    assert "list_conversation_messages(" in switch_block
+    assert "build_with_diagnostics(" not in switch_block
+    assert "generate_text(" not in switch_block
+    assert "append_user_message(" not in switch_block
+    assert "append_assistant_message(" not in switch_block
+
+
+def test_invalid_workspace_conversation_state_is_cleared_safely():
+    source = load_page_source()
+
+    assert "current_conversation_id not in conversation_ids" in source
+    assert "selector_conversation_id not in conversation_ids" in source
+    assert "st.session_state.pop(CONVERSATION_STATE_KEY, None)" in source
+    assert "st.session_state.pop(CONVERSATION_SELECTOR_KEY, None)" in source

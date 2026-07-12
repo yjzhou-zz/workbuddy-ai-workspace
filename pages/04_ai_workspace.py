@@ -9,6 +9,7 @@ from src.chat_service import (
     create_conversation,
     get_workspace_conversation,
     list_conversation_messages,
+    list_workspace_conversations,
 )
 from src.db import SessionLocal
 from src.context_budget import ContextBudgetError
@@ -33,11 +34,37 @@ from src.workspace_service import WorkspaceServiceError, get_workspace_for_user
 
 
 CONVERSATION_STATE_KEY = "ai_workspace_conversation_id"
+CONVERSATION_SELECTOR_KEY = "ai_workspace_conversation_selector"
 BLOCKED_MESSAGE = (
     "The selected context exceeds the configured token budget. "
     "Reduce the number of selected files or shorten the request, then try again."
 )
 FAILED_MESSAGE = "The AI request could not be completed. Please try again."
+
+
+def format_conversation_label(conversation_id: int, title: str | None) -> str:
+    """Return a stable label without loading Conversation messages."""
+    normalized_title = title.strip() if isinstance(title, str) else ""
+    display_title = normalized_title or "Untitled conversation"
+    return f"{display_title} · #{conversation_id}"
+
+
+def clear_conversation_selection() -> None:
+    """Enter blank new-conversation state without creating database rows."""
+    st.session_state.pop(CONVERSATION_STATE_KEY, None)
+    st.session_state.pop(CONVERSATION_SELECTOR_KEY, None)
+
+
+def message_rows_from_records(messages):
+    """Detach display-only message values from ORM records."""
+    return [
+        {
+            "role": message.role,
+            "content": message.content,
+            "status": message.status,
+        }
+        for message in messages
+    ]
 
 
 def generate_ai_response(
@@ -272,6 +299,8 @@ if isinstance(current_conversation_id, bool) or not isinstance(
     current_conversation_id = None
 
 message_rows = []
+conversation_rows = []
+selector_conversation_id = None
 try:
     with SessionLocal() as session:
         # 业务边界：页面展示任何 Workspace 内容前重新验证当前成员关系。
@@ -290,6 +319,44 @@ try:
             shared_file.id: shared_file.original_filename
             for shared_file in shared_files
         }
+        conversations = list_workspace_conversations(
+            session,
+            current_workspace_id,
+            current_user_id,
+        )
+        conversation_rows = [
+            {
+                "id": conversation.id,
+                "title": conversation.title,
+            }
+            for conversation in conversations
+        ]
+        conversation_ids = {row["id"] for row in conversation_rows}
+        selector_conversation_id = st.session_state.get(
+            CONVERSATION_SELECTOR_KEY
+        )
+        if (
+            isinstance(selector_conversation_id, bool)
+            or not isinstance(selector_conversation_id, int)
+            or selector_conversation_id not in conversation_ids
+        ):
+            st.session_state.pop(CONVERSATION_SELECTOR_KEY, None)
+            selector_conversation_id = None
+        if (
+            selector_conversation_id is not None
+            and selector_conversation_id != current_conversation_id
+        ):
+            current_conversation_id = selector_conversation_id
+            st.session_state[CONVERSATION_STATE_KEY] = (
+                current_conversation_id
+            )
+        if (
+            current_conversation_id is not None
+            and current_conversation_id not in conversation_ids
+        ):
+            st.session_state.pop(CONVERSATION_STATE_KEY, None)
+            st.session_state.pop(CONVERSATION_SELECTOR_KEY, None)
+            current_conversation_id = None
         if current_conversation_id is not None:
             try:
                 get_workspace_conversation(
@@ -308,14 +375,7 @@ try:
                 st.session_state.pop(CONVERSATION_STATE_KEY, None)
                 current_conversation_id = None
             else:
-                message_rows = [
-                    {
-                        "role": message.role,
-                        "content": message.content,
-                        "status": message.status,
-                    }
-                    for message in stored_messages
-                ]
+                message_rows = message_rows_from_records(stored_messages)
 except (WorkspaceServiceError, FileServiceError):
     st.session_state["current_workspace_id"] = None
     st.session_state.pop(CONVERSATION_STATE_KEY, None)
@@ -336,6 +396,72 @@ skill_names = {skill.name: skill.description for skill in skills}
 
 st.subheader("Current Workspace")
 st.write(workspace_name)
+
+st.markdown("### Conversations")
+st.button(
+    "New conversation",
+    on_click=clear_conversation_selection,
+)
+conversation_labels = {
+    row["id"]: format_conversation_label(row["id"], row["title"])
+    for row in conversation_rows
+}
+if not conversation_labels:
+    st.info("No conversation history yet. Start with a new question.")
+else:
+    if (
+        current_conversation_id is not None
+        and selector_conversation_id is None
+    ):
+        st.session_state[CONVERSATION_SELECTOR_KEY] = current_conversation_id
+    selected_conversation_id = st.selectbox(
+        "Conversation history",
+        options=list(conversation_labels),
+        index=(
+            list(conversation_labels).index(current_conversation_id)
+            if current_conversation_id in conversation_labels
+            else None
+        ),
+        format_func=conversation_labels.__getitem__,
+        key=CONVERSATION_SELECTOR_KEY,
+        placeholder="Select a conversation",
+    )
+    if (
+        selected_conversation_id is not None
+        and selected_conversation_id != current_conversation_id
+    ):
+        try:
+            with SessionLocal() as conversation_session:
+                get_workspace_conversation(
+                    conversation_session,
+                    current_workspace_id,
+                    selected_conversation_id,
+                    current_user_id,
+                )
+                selected_messages = list_conversation_messages(
+                    conversation_session,
+                    current_workspace_id,
+                    selected_conversation_id,
+                    current_user_id,
+                )
+                message_rows = message_rows_from_records(selected_messages)
+        except (ConversationNotFoundError, ChatServiceError):
+            st.session_state.pop(CONVERSATION_STATE_KEY, None)
+            st.session_state.pop(CONVERSATION_SELECTOR_KEY, None)
+            current_conversation_id = None
+            message_rows = []
+            st.error("The selected conversation is unavailable.")
+        except WorkspaceServiceError:
+            st.session_state.pop(CONVERSATION_STATE_KEY, None)
+            st.session_state.pop(CONVERSATION_SELECTOR_KEY, None)
+            current_conversation_id = None
+            message_rows = []
+            st.error("The selected conversation is unavailable.")
+        else:
+            current_conversation_id = selected_conversation_id
+            st.session_state[CONVERSATION_STATE_KEY] = (
+                selected_conversation_id
+            )
 
 selected_skill_name = st.selectbox(
     "Skill",
