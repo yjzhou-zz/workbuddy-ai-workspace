@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import fitz
 import pytest
@@ -11,6 +12,8 @@ from src.file_service import (
     create_file_record,
     create_shared_file_from_upload,
 )
+from src.llm_config import LLMConfig
+from src.llm_service import LLMService
 from src.skill_loader import SkillDefinition
 from src.skill_registry import SkillRegistry
 from src.system_prompt_service import set_workspace_system_prompt
@@ -476,3 +479,154 @@ def test_messages_match_llm_service_input_shape(
     assert isinstance(messages, list)
     assert all(set(message) == {"role", "content"} for message in messages)
     assert all(isinstance(message["content"], str) for message in messages)
+
+
+def test_builder_messages_pass_directly_to_offline_llm_service(
+    registry, session, workspace_context
+):
+    workspace, owner, _, _ = workspace_context
+    messages = build(
+        WorkspaceContextBuilder(registry), session,
+        workspace_id=workspace.id, actor_user_id=owner.id,
+        selected_file_ids=[],
+    )
+    calls = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=SimpleNamespace(content="Offline answer")
+            )])
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
+    service = LLMService(
+        LLMConfig(
+            base_url="https://offline.invalid/v1",
+            api_key="integration-secret-key",
+            model="integration-model",
+            timeout=5,
+        ),
+        client_factory=lambda **kwargs: fake_client,
+    )
+
+    assert service.generate_text(messages) == "Offline answer"
+    assert calls == [{"model": "integration-model", "messages": messages}]
+
+
+def test_two_workspaces_keep_prompts_and_files_strictly_isolated(
+    registry, session, tmp_path
+):
+    owner_a = User(display_name="Owner A")
+    owner_b = User(display_name="Owner B")
+    workspace_a = Workspace(name="Workspace A", creator=owner_a)
+    workspace_b = Workspace(name="Workspace B", creator=owner_b)
+    workspace_a.memberships.append(WorkspaceMember(user=owner_a, role="owner"))
+    workspace_b.memberships.append(WorkspaceMember(user=owner_b, role="owner"))
+    session.add_all([workspace_a, workspace_b])
+    session.commit()
+    set_workspace_system_prompt(session, workspace_a.id, owner_a.id, "PROMPT-ONLY-A")
+    set_workspace_system_prompt(session, workspace_b.id, owner_b.id, "PROMPT-ONLY-B")
+    file_a = upload_context_file(
+        session, workspace_a, owner_a, tmp_path, "only-a.txt", b"CONTENT-ONLY-A"
+    )
+    file_b = upload_context_file(
+        session, workspace_b, owner_b, tmp_path, "only-b.md", b"CONTENT-ONLY-B"
+    )
+    builder = WorkspaceContextBuilder(registry, tmp_path)
+
+    messages_a = build(
+        builder, session, workspace_id=workspace_a.id,
+        actor_user_id=owner_a.id, selected_file_ids=[file_a.id],
+    )
+    messages_b = build(
+        builder, session, workspace_id=workspace_b.id,
+        actor_user_id=owner_b.id, selected_file_ids=[file_b.id],
+    )
+    text_a = "\n".join(message["content"] for message in messages_a)
+    text_b = "\n".join(message["content"] for message in messages_b)
+
+    assert all(value in text_a for value in ["PROMPT-ONLY-A", "only-a.txt", "CONTENT-ONLY-A"])
+    assert all(value not in text_a for value in ["PROMPT-ONLY-B", "only-b.md", "CONTENT-ONLY-B"])
+    assert all(value in text_b for value in ["PROMPT-ONLY-B", "only-b.md", "CONTENT-ONLY-B"])
+    assert all(value not in text_b for value in ["PROMPT-ONLY-A", "only-a.txt", "CONTENT-ONLY-A"])
+
+
+def test_non_member_cannot_build_or_learn_context_details(
+    registry, session, workspace_context, tmp_path
+):
+    workspace, owner, _, non_member = workspace_context
+    set_workspace_system_prompt(
+        session, workspace.id, owner.id, "HIDDEN-WORKSPACE-PROMPT"
+    )
+    shared_file = upload_context_file(
+        session, workspace, owner, tmp_path,
+        "hidden-file.txt", b"HIDDEN-FILE-CONTENT",
+    )
+
+    with pytest.raises(WorkspaceAccessError) as error_info:
+        build(
+            WorkspaceContextBuilder(registry, tmp_path), session,
+            workspace_id=workspace.id, actor_user_id=non_member.id,
+            selected_file_ids=[shared_file.id],
+        )
+
+    error_text = str(error_info.value)
+    assert "HIDDEN-WORKSPACE-PROMPT" not in error_text
+    assert "hidden-file.txt" not in error_text
+    assert "HIDDEN-FILE-CONTENT" not in error_text
+
+
+def test_final_message_sections_and_internal_values_are_constrained(
+    registry, session, workspace_context, tmp_path
+):
+    workspace, owner, _, _ = workspace_context
+    set_workspace_system_prompt(session, workspace.id, owner.id, "Workspace policy.")
+    shared_file = upload_context_file(
+        session, workspace, owner, tmp_path, "reference.txt", b"Reference body."
+    )
+    messages = build(
+        WorkspaceContextBuilder(registry, tmp_path), session,
+        workspace_id=workspace.id, actor_user_id=owner.id,
+        selected_file_ids=[shared_file.id], user_request="Current request.",
+    )
+
+    assert len(messages) == 2
+    assert [message["role"] for message in messages] == ["system", "user"]
+    system_content = messages[0]["content"]
+    user_content = messages[1]["content"]
+    assert system_content.count("Workspace Instructions") == 1
+    assert system_content.count("Selected Skill Instructions") == 1
+    assert "Reference Files" not in system_content
+    assert "Current Task" not in system_content
+    assert user_content.startswith("Reference Files")
+    assert user_content.count("Current Task") == 1
+    assert "Workspace Instructions" not in user_content
+    assert "Selected Skill Instructions" not in user_content
+
+    combined = system_content + "\n" + user_content
+    forbidden_values = [
+        shared_file.relative_path,
+        shared_file.stored_filename,
+        str(registry.get("example-skill").source_path),
+        "integration-secret-key",
+    ]
+    assert all(value not in combined for value in forbidden_values)
+
+
+def test_no_files_has_no_empty_reference_block(
+    registry, session, workspace_context
+):
+    workspace, owner, _, _ = workspace_context
+    messages = build(
+        WorkspaceContextBuilder(registry), session,
+        workspace_id=workspace.id, actor_user_id=owner.id,
+        selected_file_ids=[], user_request="Only this task.",
+    )
+
+    assert len(messages) == 2
+    assert messages[1] == {"role": "user", "content": "Only this task."}
+    assert "Reference Files" not in messages[1]["content"]
+    assert "[File:" not in messages[1]["content"]
