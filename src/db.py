@@ -11,7 +11,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STORAGE_DIR = PROJECT_ROOT / "storage"
 DATABASE_PATH = STORAGE_DIR / "team_workspace.db"
 DATABASE_URL = f"sqlite:///{DATABASE_PATH.as_posix()}"
-DEMO_USER_NAMES = ("张三", "李四")
+DEMO_USER_NAMES = (
+    "张三",
+    "李四",
+    "Carol Li",
+    "David Zhang",
+    "Emma Liu",
+)
 
 
 def create_engine_for_url(database_url: str) -> Engine:

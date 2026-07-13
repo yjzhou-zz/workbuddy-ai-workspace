@@ -146,7 +146,13 @@ def test_seed_demo_users_creates_expected_users(database_engine):
         seed_demo_users(session)
         display_names = set(session.scalars(select(User.display_name)))
 
-    assert display_names == {"张三", "李四"}
+    assert display_names == {
+        "张三",
+        "李四",
+        "Carol Li",
+        "David Zhang",
+        "Emma Liu",
+    }
 
 
 def test_seed_demo_users_is_idempotent(database_engine):
@@ -155,7 +161,70 @@ def test_seed_demo_users_is_idempotent(database_engine):
         seed_demo_users(session)
         users = session.scalars(select(User)).all()
 
-    assert len(users) == 2
+    assert len(users) == 5
+
+
+def test_seed_demo_users_completes_existing_database_without_changes(
+    database_engine,
+):
+    with Session(database_engine) as session:
+        first_user = User(display_name="张三")
+        second_user = User(display_name="李四")
+        session.add_all([first_user, second_user])
+        session.commit()
+        original_users = {
+            user.display_name: (user.id, user.created_at)
+            for user in (first_user, second_user)
+        }
+
+        seed_demo_users(session)
+        users = list(session.scalars(select(User).order_by(User.id)))
+
+    assert len(users) == 5
+    assert {
+        user.display_name: (user.id, user.created_at)
+        for user in users[:2]
+    } == original_users
+    assert [user.display_name for user in users[2:]] == [
+        "Carol Li",
+        "David Zhang",
+        "Emma Liu",
+    ]
+
+
+def test_seed_demo_users_does_not_add_workspace_memberships(database_engine):
+    with Session(database_engine) as session:
+        owner = User(display_name="张三")
+        workspace = Workspace(name="Existing Workspace", creator=owner)
+        workspace.memberships.append(
+            WorkspaceMember(user=owner, role="owner")
+        )
+        session.add(workspace)
+        session.commit()
+        workspace_id = workspace.id
+        owner_id = owner.id
+
+        seed_demo_users(session)
+
+        membership_user_ids = set(
+            session.scalars(
+                select(WorkspaceMember.user_id).where(
+                    WorkspaceMember.workspace_id == workspace_id
+                )
+            )
+        )
+        new_user_ids = set(
+            session.scalars(
+                select(User.id).where(
+                    User.display_name.in_(
+                        ("Carol Li", "David Zhang", "Emma Liu")
+                    )
+                )
+            )
+        )
+
+    assert membership_user_ids == {owner_id}
+    assert membership_user_ids.isdisjoint(new_user_ids)
 
 
 def test_workspace_member_pair_cannot_be_duplicated(database_engine):

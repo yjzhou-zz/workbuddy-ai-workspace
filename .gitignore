@@ -47,3 +47,5 @@ artifacts/**
 .idea/
 .DS_Store
 Thumbs.db
+
+example/
